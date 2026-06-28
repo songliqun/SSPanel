@@ -119,6 +119,13 @@ func (m *TrafficMonitor) checkOnce() {
 		}
 	}
 
+	// 将计算出的流量更新到用户表
+	for email, total := range userTraffic {
+		db.Model(&models.User{}).Where("email = ?", email).Update("traffic_used", total)
+	}
+	// 对于有 Xray 记录但不在 NodeUser 中的用户，也尝试更新
+	// （避免残留数据导致问题，跳过不在数据库中的用户）
+
 	// 检查每个用户是否超限
 	overLimitUsers := make(map[string]bool) // email -> isOverLimit
 

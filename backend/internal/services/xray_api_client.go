@@ -670,7 +670,7 @@ func buildUserAccount(protocol, email, flow string) *serial.TypedMessage {
 func splitStatName(name string) []string {
 	result := []string{}
 	start := 0
-	for i := 0; i < len(name); i++ {
+	for i := 0; i+3 <= len(name); i++ {
 		if name[i:i+3] == ">>>" {
 			result = append(result, name[start:i])
 			start = i + 3
