@@ -7,16 +7,19 @@ export const authAPI = {
   getProfile: () => request.get('/user/profile'),
   updateProfile: (data: { email: string }) => request.put('/user/profile', data),
   changePassword: (data: { old_password: string; new_password: string }) => request.post('/user/change-password', data),
+  // 普通用户个人接口
+  getMyNodes: () => request.get('/user/nodes'),
+  getMySubscriptionUrl: () => request.get('/user/subscription-url'),
 }
 
 // 服务器 API
 export const serverAPI = {
   list: () => request.get('/servers'),
   get: (id: number) => request.get(`/servers/${id}`),
-  create: (data: any) => request.post('/servers', data),
-  update: (id: number, data: any) => request.put(`/servers/${id}`, data),
+  create: (data: unknown) => request.post('/servers', data),
+  update: (id: number, data: unknown) => request.put(`/servers/${id}`, data),
   delete: (id: number) => request.delete(`/servers/${id}`),
-  testConnection: (id: number) => request.post(`/servers/${id}/test`),
+  viewNode: (id: number) => request.post(`/servers/${id}/test`),
   sync: (id: number) => request.post(`/xray/services/${id}/sync`),
 }
 
@@ -24,19 +27,23 @@ export const serverAPI = {
 export const nodeAPI = {
   list: () => request.get('/nodes'),
   get: (id: number) => request.get(`/nodes/${id}`),
-  create: (data: any) => request.post('/nodes', data),
-  update: (id: number, data: any) => request.put(`/nodes/${id}`, data),
+  create: (data: unknown) => request.post('/nodes', data),
+  update: (id: number, data: unknown) => request.put(`/nodes/${id}`, data),
   delete: (id: number) => request.delete(`/nodes/${id}`),
   toggle: (id: number) => request.post(`/nodes/${id}/toggle`),
+  generateRealityKeys: () => request.post('/nodes/generate-reality-keys'),
 }
 
 // 用户 API
 export const userAPI = {
   list: () => request.get('/users'),
   get: (id: number) => request.get(`/users/${id}`),
-  create: (data: any) => request.post('/users', data),
-  update: (id: number, data: any) => request.put(`/users/${id}`, data),
+  create: (data: unknown) => request.post('/users', data),
+  update: (id: number, data: unknown) => request.put(`/users/${id}`, data),
   delete: (id: number) => request.delete(`/users/${id}`),
+  userNodes: (id: number) => request.get(`/users/${id}/nodes`),
+  batchSetNodes: (id: number, data: { nodeIds: number[] }) => request.put(`/users/${id}/nodes`, data),
+  subscriptionUrl: (id: number) => request.get(`/users/${id}/subscription-url`),
 }
 
 // 统计 API
@@ -44,4 +51,11 @@ export const statsAPI = {
   getOverview: () => request.get('/stats/overview'),
   getUserStats: () => request.get('/stats/users'),
   getTrafficStats: () => request.get('/stats/traffic'),
+  getRecentLogs: () => request.get('/stats/logs'),
+}
+
+// 设置 API
+export const settingsAPI = {
+  getSettings: () => request.get('/settings'),
+  updateSettings: (data: { free_url: string }) => request.put('/settings', data),
 }

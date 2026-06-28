@@ -52,6 +52,7 @@ func InitDB(dbPath string) {
 		&models.NodeUser{},
 		&models.TrafficStat{},
 		&models.OperationLog{},
+		&models.GlobalSetting{},
 	)
 
 	fmt.Println("Database migrated successfully")

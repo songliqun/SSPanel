@@ -16,15 +16,17 @@ func NewStatsService() *StatsService {
 func (s *StatsService) GetOverview(c *gin.Context) {
 	db := database.GetDB()
 
-	var userCount, serverCount, nodeCount int64
+	var userCount, serverCount, nodeCount, onlineNodeCount int64
 	db.Model(&models.User{}).Count(&userCount)
 	db.Model(&models.Server{}).Count(&serverCount)
 	db.Model(&models.Node{}).Count(&nodeCount)
+	db.Model(&models.Node{}).Where("enable = ?", true).Count(&onlineNodeCount)
 
 	c.JSON(200, gin.H{
-		"total_users":  userCount,
-		"total_servers": serverCount,
-		"total_nodes":  nodeCount,
+		"totalUsers":  userCount,
+		"totalServers": serverCount,
+		"totalNodes":  nodeCount,
+		"onlineNodes": onlineNodeCount,
 	})
 }
 
@@ -38,8 +40,8 @@ func (s *StatsService) GetUserStats(c *gin.Context) {
 		stats = append(stats, map[string]interface{}{
 			"id":            user.ID,
 			"username":      user.Username,
-			"traffic_used":  user.TrafficUsed,
-			"traffic_limit": user.TrafficLimit,
+			"trafficUsed":   user.TrafficUsed,
+			"trafficLimit":  user.TrafficLimit,
 		})
 	}
 
@@ -52,4 +54,12 @@ func (s *StatsService) GetTrafficStats(c *gin.Context) {
 	db.Order("date desc").Limit(30).Find(&stats)
 
 	c.JSON(200, stats)
+}
+
+func (s *StatsService) GetRecentLogs(c *gin.Context) {
+	db := database.GetDB()
+	var logs []models.OperationLog
+	db.Order("created_at desc").Limit(20).Find(&logs)
+
+	c.JSON(200, logs)
 }

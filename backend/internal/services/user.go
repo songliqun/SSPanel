@@ -1,12 +1,26 @@
 package services
 
 import (
+	"crypto/rand"
+	"fmt"
 	"SSPanel/internal/database"
 	"SSPanel/internal/models"
+	"strconv"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 )
+
+// generateUUID 生成一个随机的 UUID v4 字符串
+func generateUUID() string {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "00000000-0000-0000-0000-000000000000"
+	}
+	b[6] = (b[6] & 0x0f) | 0x40 // version 4
+	b[8] = (b[8] & 0x3f) | 0x80 // variant RFC 4122
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
 
 type UserService struct{}
 
@@ -51,7 +65,7 @@ func (s *UserService) GetUser(c *gin.Context) {
 
 func (s *UserService) UpdateUser(c *gin.Context) {
 	id := c.Param("id")
-	var req models.User
+	var req UpdateUserRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(400, gin.H{"error": err.Error()})
 		return
@@ -81,4 +95,107 @@ func (s *UserService) DeleteUser(c *gin.Context) {
 	})
 
 	c.JSON(200, gin.H{"message": "User deleted successfully"})
+}
+
+// ListMyNodes 获取当前登录用户自己已分配的节点列表（带节点详情）
+func (s *UserService) ListMyNodes(c *gin.Context) {
+	userID := c.MustGet("user_id").(uint)
+	db := database.GetDB()
+
+	var nodeUsers []models.NodeUser
+	db.Preload("Node").Where("user_id = ?", userID).Find(&nodeUsers)
+
+	c.JSON(200, nodeUsers)
+}
+
+// ListUserNodes 获取用户已分配的节点列表（带节点详情，管理员专用）
+func (s *UserService) ListUserNodes(c *gin.Context) {
+	id := c.Param("id")
+	db := database.GetDB()
+
+	var nodeUsers []models.NodeUser
+	db.Preload("Node").Where("user_id = ?", id).Find(&nodeUsers)
+
+	c.JSON(200, nodeUsers)
+}
+
+// UpdateUserRequest 更新用户请求体（避免直接绑定 models.User 导致 time.Time 解析失败）
+type UpdateUserRequest struct {
+	Email        string `json:"email"`
+	Role         string `json:"role"`
+	IsActive     bool   `json:"isActive"`
+	ExpiresAt    string `json:"expiresAt"`
+	TrafficLimit int64  `json:"trafficLimit"`
+}
+
+// BatchSetUserNodesRequest 批量设置用户节点请求体
+type BatchSetUserNodesRequest struct {
+	NodeIDs []uint `json:"nodeIds" binding:"required"`
+}
+
+// BatchSetUserNodes 批量设置用户可访问的节点
+func (s *UserService) BatchSetUserNodes(c *gin.Context) {
+	idStr := c.Param("id")
+	userID, err := strconv.ParseUint(idStr, 10, 64)
+	if err != nil {
+		c.JSON(400, gin.H{"error": "Invalid user ID"})
+		return
+	}
+
+	var req BatchSetUserNodesRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(400, gin.H{"error": err.Error()})
+		return
+	}
+
+	db := database.GetDB()
+
+	// 先检查用户是否存在
+	var user models.User
+	if err := db.First(&user, userID).Error; err != nil {
+		c.JSON(404, gin.H{"error": "User not found"})
+		return
+	}
+
+	db.Transaction(func(tx *gorm.DB) error {
+		// 删除旧的节点关联
+		tx.Where("user_id = ?", userID).Delete(&models.NodeUser{})
+
+		// 批量创建新的节点关联
+		for _, nodeID := range req.NodeIDs {
+			// 检查节点是否存在
+			var node models.Node
+			if err := tx.First(&node, nodeID).Error; err != nil {
+				continue // 跳过不存在的节点
+			}
+
+			nu := models.NodeUser{
+				NodeID: nodeID,
+				UserID: uint(userID),
+				Email:  user.Email,
+				UUID:   generateUUID(),
+				Enable: true,
+				Flow:   node.Flow, // 继承节点的 flow
+				Reset:  0,
+				DL:     0,
+				UL:     0,
+			}
+			tx.Create(&nu)
+		}
+		return nil
+	})
+
+	// 同步到 Xray
+	xrayService := NewXrayAPIService()
+	for _, nodeID := range req.NodeIDs {
+		if err := xrayService.SyncNodeUsersByID(nodeID); err != nil {
+			c.JSON(200, gin.H{
+				"message": "User nodes updated but Xray sync failed",
+				"error":   fmt.Sprintf("Failed to sync node %d: %v", nodeID, err),
+			})
+			return
+		}
+	}
+
+	c.JSON(200, gin.H{"message": "User nodes updated successfully"})
 }

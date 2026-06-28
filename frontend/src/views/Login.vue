@@ -91,8 +91,13 @@ async function handleLogin() {
         userStore.setToken(data.token)
         userStore.setUserInfo(data.user)
         ElMessage.success('登录成功')
-        router.push('/')
-      } catch (error) {
+        // 根据角色跳转到不同页面
+        if (data.user.role === 'admin') {
+          router.push('/dashboard')
+        } else {
+          router.push('/my')
+        }
+      } catch (error: any) {
         console.error(error)
       } finally {
         loading.value = false
@@ -114,7 +119,7 @@ async function handleRegisterSubmit() {
         await authAPI.register(registerForm)
         ElMessage.success('注册成功，请登录')
         registerVisible.value = false
-      } catch (error) {
+      } catch (error: any) {
         console.error(error)
       } finally {
         registerLoading.value = false

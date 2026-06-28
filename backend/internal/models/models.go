@@ -18,6 +18,7 @@ type User struct {
 	ExpiresAt       time.Time      `json:"expiresAt"`
 	TrafficLimit    int64          `gorm:"default:0" json:"trafficLimit"` // 流量限制(字节)，0表示无限制
 	TrafficUsed     int64          `gorm:"default:0" json:"trafficUsed"`
+	SubscriptionURL string         `gorm:"size:500" json:"subscriptionUrl"` // 订阅令牌
 	Nodes           []Node         `gorm:"foreignKey:OwnerID" json:"nodes,omitempty"`
 	CreatedAt       time.Time      `json:"createdAt"`
 	UpdatedAt       time.Time      `json:"updatedAt"`
@@ -47,26 +48,74 @@ type Node struct {
 	OwnerID       uint      `gorm:"index" json:"ownerId"`
 	Name          string    `gorm:"size:100" json:"name"`
 	Protocol      string    `gorm:"size:20" json:"protocol"` // vmess, vless, trojan, shadowsocks
+	Flow          string    `gorm:"size:50" json:"flow"`     // VLESS/Trojan flow: xtls-rprx-vision, etc.
 	Address       string    `gorm:"size:255" json:"address"`
-	Port         int       `json:"port"`
+	Port          int       `json:"port"`
 	PortModified  bool      `gorm:"default:false" json:"portModified"`
 	AlterID       int       `gorm:"default:0" json:"alterId"`
-	Transport     string    `gorm:"size:50;default:tcp" json:"transport"` // tcp, ws, h2, grpc
+	Transport     string    `gorm:"size:50;default:tcp" json:"transport"` // tcp, ws, h2, grpc, quic, httpupgrade, splithttp, xhttp
 	Path          string    `gorm:"size:255" json:"path"`
 	Host          string    `gorm:"size:255" json:"host"`
 	TLS           bool      `gorm:"default:false" json:"tls"`
 	SNI           string    `gorm:"size:255" json:"sni"`
-	StreamSecurity string  `gorm:"size:20" json:"streamSecurity"`
-	Enable       bool      `gorm:"default:true" json:"enable"`
-	Sort         int       `gorm:"default:0" json:"sort"`
-	Remark       string    `gorm:"size:255" json:"remark"`
-	Config       string    `gorm:"type:text" json:"config"` // JSON 配置
+	StreamSecurity string   `gorm:"size:20" json:"streamSecurity"` // tls, reality, none
+
+	// TLS/REALITY 高级参数
+	Fingerprint    string `gorm:"size:50" json:"fingerprint"`    // tls fingerprint: chrome, firefox, safari, ios, android, edge, qq
+	ALPN           string `gorm:"size:100" json:"alpn"`          // alpn values, comma separated: h2,http/1.1
+	AllowInsecure  bool   `json:"allowInsecure"`                 // 是否允许不安全连接
+	RealityDest          string `gorm:"size:255" json:"realityDest"`           // REALITY dest
+	RealityXver          uint32 `gorm:"default:0" json:"realityXver"`         // REALITY xver
+	RealityShortID       string `gorm:"size:500" json:"realityShortId"`       // REALITY short ID (逗号分隔, 对应 shortIds 数组)
+	RealitySpiderX       string `gorm:"size:255" json:"realitySpiderX"`       // REALITY SpiderX
+	RealityPrivateKey    string `gorm:"size:255" json:"realityPrivateKey"`    // REALITY private key (服务端必需)
+	RealityServerNames   string `gorm:"size:500" json:"realityServerNames"`   // REALITY server names (逗号分隔, 对应 serverNames 数组)
+	RealityPublicKey     string `gorm:"size:255" json:"realityPublicKey"`     // REALITY public key (客户端订阅需要)
+
+	// Sniffing 设置
+	SniffingEnabled      bool   `gorm:"default:true" json:"sniffingEnabled"`    // 是否启用 sniffing
+	SniffingDestOverride string `gorm:"size:200" json:"sniffingDestOverride"` // 逗号分隔的 destOverride (如 http,tls,quic)
+	SniffingRouteOnly    bool   `gorm:"default:true" json:"sniffingRouteOnly"`  // sniffing routeOnly
+
+	// 传输层高级参数
+	ServiceName   string `gorm:"size:255" json:"serviceName"`   // gRPC serviceName
+	HeaderType    string `gorm:"size:50" json:"headerType"`     // TCP header type: http
+	QuicSecurity  string `gorm:"size:50" json:"quicSecurity"`   // QUIC encryption: aes-128-gcm, chacha20-poly1305, none
+	QuicKey       string `gorm:"size:255" json:"quicKey"`       // QUIC encryption key
+	QuicType      string `gorm:"size:50" json:"quicType"`       // QUIC header type: srtp, utp, wechat-video, dtls, wireguard
+	GrpcMultiMode bool   `json:"grpcMultiMode"`                  // gRPC multi mode
+	GrpcIdleTimeout int  `gorm:"default:0" json:"grpcIdleTimeout"` // gRPC idle timeout (seconds)
+	GrpcHealthCheck bool `json:"grpcHealthCheck"`                // gRPC health check
+	GrpcPermitWithoutStream bool `json:"grpcPermitWithoutStream"` // gRPC permit without stream
+	HTTPUpHost    string `gorm:"size:255" json:"httpUpHost"`     // httpupgrade host header
+	HTTPUpPath    string `gorm:"size:255" json:"httpUpPath"`     // httpupgrade path
+	HTTPOptions   string `gorm:"size:500" json:"httpOptions"`    // xhttp options JSON
+	XHTTPMode     string `gorm:"column:x_http_mode;size:50" json:"xhttpMode"`       // xhttp mode: stream, stream-up, stream-down, stream-one-way
+	XHTTPPRName   string `gorm:"column:x_http_pr_name;size:50" json:"xhttpPrName"`     // xhttp PR name
+	XHTTPExtra    string `gorm:"column:x_http_extra;size:500" json:"xhttpExtra"`     // xhttp extra JSON
+
+	// 协议特定参数
+	Method       string `gorm:"size:20" json:"method"`            // Shadowsocks cipher: aes-256-gcm, aes-128-gcm, chacha20-ietf-poly1305, 2022-blake3-aes-128-gcm, etc.
+	UserLevel    uint32 `gorm:"default:0" json:"userLevel"`       // User level for routing
+	TrojanFlood  bool   `json:"trojanFlood"`                      // Trojan flood (padding)
+	VMessNet     string `gorm:"size:50" json:"vmessNet"`          // VMess fallback network
+
+	// 前置节点（链式代理）
+	ParentNodeType string `gorm:"size:20;default:''" json:"parentNodeType"` // node: 其他节点, group: 模板中的中间节点组
+	ParentNodeId   uint   `gorm:"default:0" json:"parentId"`                 // 前置节点 ID (parentNodeType=node 时有效)
+
+	// 其他参数
+	Listen       string `gorm:"size:255" json:"listen"`           // Bind address (e.g., 127.0.0.1)
+	Enable       bool   `gorm:"default:true" json:"enable"`
+	Sort         int    `gorm:"default:0" json:"sort"`
+	Remark       string `gorm:"size:255" json:"remark"`
+	Config       string `gorm:"type:text" json:"config"` // JSON 配置
 	CreatedAt    time.Time `json:"createdAt"`
 	UpdatedAt    time.Time `json:"updatedAt"`
 
 	// 关联
-	Server *Server  `gorm:"foreignKey:ServerID" json:"server,omitempty"`
-	Owner  *User    `gorm:"foreignKey:OwnerID" json:"owner,omitempty"`
+	Server *Server `gorm:"foreignKey:ServerID" json:"server,omitempty"`
+	Owner  *User   `gorm:"foreignKey:OwnerID" json:"owner,omitempty"`
 }
 
 // NodeUser 节点用户关联模型
@@ -74,7 +123,8 @@ type NodeUser struct {
 	ID        uint      `gorm:"primaryKey" json:"id"`
 	NodeID    uint      `gorm:"index" json:"nodeId"`
 	UserID    uint      `gorm:"index" json:"userId"`
-	Email     string    `gorm:"size:100" json:"email"` // Xray UUID 或密码
+	Email     string    `gorm:"size:100" json:"email"` // 用户邮箱
+	UUID      string    `gorm:"size:100" json:"uuid"` // Xray 用户 UUID
 	Sort      int       `gorm:"default:0" json:"sort"`
 	Enable    bool      `gorm:"default:true" json:"enable"`
 	Flow      string    `gorm:"size:20;default:''" json:"flow"` // xtcp, ws, etc.
@@ -111,4 +161,13 @@ type OperationLog struct {
 	Details   string    `gorm:"type:text" json:"details"`
 	IP        string    `gorm:"size:50" json:"ip"`
 	CreatedAt time.Time `json:"createdAt"`
+}
+
+// GlobalSetting 全局配置表
+type GlobalSetting struct {
+	ID        uint      `gorm:"primaryKey" json:"id"`
+	Key       string    `gorm:"uniqueIndex;size:100" json:"key"`
+	Value     string    `gorm:"type:text" json:"value"`
+	CreatedAt time.Time `json:"createdAt"`
+	UpdatedAt time.Time `json:"updatedAt"`
 }

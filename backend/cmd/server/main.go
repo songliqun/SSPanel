@@ -6,18 +6,29 @@ import (
 	"SSPanel/internal/frontend"
 	"SSPanel/internal/middleware"
 	"SSPanel/internal/services"
+	"flag"
 	"io"
 	"log"
 	"mime"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 )
 
 func main() {
+	// 解析命令行参数
+	portFlag := flag.String("port", "", "服务器监听端口（覆盖配置文件和环境变量）")
+	flag.Parse()
+
 	// 加载配置
 	cfg := config.LoadConfig()
+
+	// 命令行参数优先级最高
+	if *portFlag != "" {
+		cfg.Port = *portFlag
+	}
 
 	// 初始化数据库
 	database.InitDB(cfg.DatabasePath)
@@ -27,6 +38,9 @@ func main() {
 
 	// 创建 Gin 引擎
 	r := setupRouter(cfg, authService)
+
+	// 启动流量监控后台任务（60秒轮询一次）
+	services.StartTrafficMonitor(60 * time.Second)
 
 	// 启动服务器
 	log.Printf("Server starting on port %s...", cfg.Port)
@@ -107,7 +121,7 @@ func setupRouter(cfg *config.Config, authService *services.AuthService) *gin.Eng
 	})
 
 	// SPA 路由回退 - 匹配其他 /frontend/ 下的路径
-	frontendPaths := []string{"login", "dashboard", "nodes", "servers", "users", "stats"}
+	frontendPaths := []string{"login", "dashboard", "nodes", "servers", "users", "stats", "settings"}
 	for _, path := range frontendPaths {
 		r.GET("/frontend/"+path, func(p string) gin.HandlerFunc {
 			return func(c *gin.Context) {
@@ -117,7 +131,7 @@ func setupRouter(cfg *config.Config, authService *services.AuthService) *gin.Eng
 	}
 
 	// 根路径下的前端路由
-	rootPaths := []string{"login", "dashboard", "nodes", "servers", "users", "stats"}
+	rootPaths := []string{"login", "dashboard", "nodes", "servers", "users", "stats", "settings"}
 	for _, path := range rootPaths {
 		r.GET("/"+path, func(p string) gin.HandlerFunc {
 			return func(c *gin.Context) {
@@ -151,54 +165,80 @@ func setupRouter(cfg *config.Config, authService *services.AuthService) *gin.Eng
 		public.POST("/auth/register", authService.Register)
 	}
 
-	// 需要认证的路由
+	// 订阅路由（无需认证，通过令牌识别用户）
+	subscriptionService := services.NewSubscriptionService()
+	r.GET("/sub/:token", subscriptionService.GetSubscriptionByToken)
+	r.GET("/api/v1/subscription/template-check", subscriptionService.CheckSubscriptionTemplate)
+
+	// 需要认证的路由（普通用户只能访问个人相关接口）
 	authenticated := r.Group("/api/v1")
 	authenticated.Use(middleware.AuthMiddleware(cfg.JWTSecret))
 	{
-		// 用户路由
+		// 个人信息路由（所有登录用户可访问）
 		authenticated.GET("/user/profile", authService.GetProfile)
 		authenticated.PUT("/user/profile", authService.UpdateProfile)
 		authenticated.POST("/user/change-password", authService.ChangePassword)
 
-	// 服务器（Xray API服务）路由
-	authenticated.GET("/servers", services.NewServerService().ListServers)
-	authenticated.POST("/servers", services.NewServerService().CreateServer)
-	authenticated.GET("/servers/:id", services.NewServerService().GetServer)
-	authenticated.PUT("/servers/:id", services.NewServerService().UpdateServer)
-	authenticated.DELETE("/servers/:id", services.NewServerService().DeleteServer)
-	authenticated.POST("/servers/:id/test", services.NewServerService().TestServerConnection)
+		// 个人节点列表（查看自己分配的节点）
+		userService := services.NewUserService()
+		authenticated.GET("/user/nodes", userService.ListMyNodes)
 
-	// 节点路由
-	authenticated.GET("/nodes", services.NewNodeService().ListNodes)
-	authenticated.POST("/nodes", services.NewNodeService().CreateNode)
-	authenticated.GET("/nodes/:id", services.NewNodeService().GetNode)
-	authenticated.PUT("/nodes/:id", services.NewNodeService().UpdateNode)
-	authenticated.DELETE("/nodes/:id", services.NewNodeService().DeleteNode)
-	authenticated.POST("/nodes/:id/toggle", services.NewNodeService().ToggleNode)
+		// 个人订阅 URL
+		authenticated.GET("/user/subscription-url", subscriptionService.GetMySubscriptionURL)
+	}
 
-	// 用户路由（管理）
-	authenticated.GET("/users", services.NewUserService().ListUsers)
-	authenticated.POST("/users", services.NewUserService().CreateUser)
-	authenticated.GET("/users/:id", services.NewUserService().GetUser)
-	authenticated.PUT("/users/:id", services.NewUserService().UpdateUser)
-	authenticated.DELETE("/users/:id", services.NewUserService().DeleteUser)
+	// 需要管理员权限的路由
+	admin := r.Group("/api/v1")
+	admin.Use(middleware.AuthMiddleware(cfg.JWTSecret), middleware.RequireAdmin())
+	{
+		// 服务器路由
+		admin.GET("/servers", services.NewServerService().ListServers)
+		admin.POST("/servers", services.NewServerService().CreateServer)
+		admin.GET("/servers/:id", services.NewServerService().GetServer)
+		admin.PUT("/servers/:id", services.NewServerService().UpdateServer)
+		admin.DELETE("/servers/:id", services.NewServerService().DeleteServer)
+		admin.POST("/servers/:id/test", services.NewServerService().TestServerConnection)
 
-	// Xray API服务管理路由
-	xrayAPI := services.NewXrayAPIService()
-	authenticated.GET("/xray/services", xrayAPI.ListServices)
-	authenticated.POST("/xray/services", xrayAPI.CreateService)
-	authenticated.GET("/xray/services/:id", xrayAPI.GetService)
-	authenticated.PUT("/xray/services/:id", xrayAPI.UpdateService)
-	authenticated.DELETE("/xray/services/:id", xrayAPI.DeleteService)
-	authenticated.POST("/xray/services/:id/test", xrayAPI.TestServiceConnection)
-	authenticated.POST("/xray/services/:id/sync", xrayAPI.SyncServiceToXray)
-	authenticated.GET("/xray/services/:id/traffic", xrayAPI.GetServiceTraffic)
-	authenticated.POST("/xray/services/:id/reset-traffic", xrayAPI.ResetServiceTraffic)
+		// 节点路由
+		admin.GET("/nodes", services.NewNodeService().ListNodes)
+		admin.POST("/nodes", services.NewNodeService().CreateNode)
+		admin.GET("/nodes/:id", services.NewNodeService().GetNode)
+		admin.PUT("/nodes/:id", services.NewNodeService().UpdateNode)
+		admin.DELETE("/nodes/:id", services.NewNodeService().DeleteNode)
+		admin.POST("/nodes/:id/toggle", services.NewNodeService().ToggleNode)
+		admin.POST("/nodes/generate-reality-keys", services.NewNodeService().GenerateX25519KeyPair)
 
-	// 统计路由
-		authenticated.GET("/stats/overview", services.NewStatsService().GetOverview)
-		authenticated.GET("/stats/users", services.NewStatsService().GetUserStats)
-		authenticated.GET("/stats/traffic", services.NewStatsService().GetTrafficStats)
+		// 用户管理路由
+		admin.GET("/users", services.NewUserService().ListUsers)
+		admin.POST("/users", services.NewUserService().CreateUser)
+		admin.GET("/users/:id", services.NewUserService().GetUser)
+		admin.PUT("/users/:id", services.NewUserService().UpdateUser)
+		admin.DELETE("/users/:id", services.NewUserService().DeleteUser)
+		admin.GET("/users/:id/nodes", services.NewUserService().ListUserNodes)
+		admin.PUT("/users/:id/nodes", services.NewUserService().BatchSetUserNodes)
+		admin.GET("/users/:id/subscription-url", subscriptionService.GetUserSubscriptionURL)
+
+		// Xray API服务管理路由
+		xrayAPI := services.NewXrayAPIService()
+		admin.GET("/xray/services", xrayAPI.ListServices)
+		admin.POST("/xray/services", xrayAPI.CreateService)
+		admin.GET("/xray/services/:id", xrayAPI.GetService)
+		admin.PUT("/xray/services/:id", xrayAPI.UpdateService)
+		admin.DELETE("/xray/services/:id", xrayAPI.DeleteService)
+		admin.POST("/xray/services/:id/test", xrayAPI.TestServiceConnection)
+		admin.POST("/xray/services/:id/sync", xrayAPI.SyncServiceToXray)
+		admin.GET("/xray/services/:id/traffic", xrayAPI.GetServiceTraffic)
+		admin.POST("/xray/services/:id/reset-traffic", xrayAPI.ResetServiceTraffic)
+
+		// 统计路由
+		admin.GET("/stats/overview", services.NewStatsService().GetOverview)
+		admin.GET("/stats/users", services.NewStatsService().GetUserStats)
+		admin.GET("/stats/traffic", services.NewStatsService().GetTrafficStats)
+		admin.GET("/stats/logs", services.NewStatsService().GetRecentLogs)
+
+		// 设置路由
+		admin.GET("/settings", services.GetSettings)
+		admin.PUT("/settings", services.UpdateSettings)
 	}
 
 	return r

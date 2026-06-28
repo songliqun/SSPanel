@@ -1,0 +1,607 @@
+package services
+
+import (
+	"crypto/rand"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"SSPanel/internal/database"
+	"SSPanel/internal/models"
+
+	"github.com/gin-gonic/gin"
+)
+
+// CheckSubscriptionTemplate 检查订阅模板中是否包含中间节点组
+func (s *SubscriptionService) CheckSubscriptionTemplate(c *gin.Context) {
+	templateBytes, err := os.ReadFile("data/config.yaml")
+	if err != nil {
+		c.JSON(500, gin.H{"hasMiddleNodeGroup": false})
+		return
+	}
+	hasMiddleNodeGroup := strings.Contains(string(templateBytes), "中间节点")
+	c.JSON(200, gin.H{"hasMiddleNodeGroup": hasMiddleNodeGroup})
+}
+
+type SubscriptionService struct{}
+
+func NewSubscriptionService() *SubscriptionService {
+	return &SubscriptionService{}
+}
+
+// GetSubscriptionByToken 通过订阅令牌获取用户的 Clash 订阅配置（公开路由）
+func (s *SubscriptionService) GetSubscriptionByToken(c *gin.Context) {
+	token := c.Param("token")
+	db := database.GetDB()
+
+	var nodeUsers []models.NodeUser
+	db.Preload("Node").Preload("Node.Server").Preload("User").
+		Joins("JOIN users ON users.id = node_users.user_id").
+		Joins("JOIN nodes ON nodes.id = node_users.node_id").
+		Where("users.subscription_url = ? AND users.is_active = ?", token, true).
+		Where("node_users.enable = ? AND nodes.enable = ?", true, true).
+		Find(&nodeUsers)
+
+	if len(nodeUsers) == 0 {
+		c.String(404, "Subscription not found")
+		return
+	}
+
+	config, err := buildClashConfig(nodeUsers)
+	if err != nil {
+		c.String(500, "Failed to load subscription template: "+err.Error())
+		return
+	}
+	c.Header("Content-Type", "text/yaml; charset=utf-8")
+	c.String(200, config)
+}
+
+// GetMySubscriptionURL 获取当前登录用户自己的订阅地址
+func (s *SubscriptionService) GetMySubscriptionURL(c *gin.Context) {
+	userID := c.MustGet("user_id").(uint)
+	db := database.GetDB()
+
+	var user models.User
+	if err := db.First(&user, userID).Error; err != nil {
+		c.JSON(404, gin.H{"error": "用户不存在"})
+		return
+	}
+
+	if user.SubscriptionURL == "" {
+		token := generateSubscriptionToken()
+		db.Model(&user).Update("subscription_url", token)
+		user.SubscriptionURL = token
+	}
+
+	subURL := buildSubscriptionURL(c, user.SubscriptionURL)
+
+	c.JSON(200, gin.H{
+		"token": user.SubscriptionURL,
+		"url":   subURL,
+	})
+}
+
+// GetUserSubscriptionURL 获取用户的订阅地址（需认证，管理员专用）
+func (s *SubscriptionService) GetUserSubscriptionURL(c *gin.Context) {
+	id := c.Param("id")
+	db := database.GetDB()
+
+	var user models.User
+	if err := db.First(&user, id).Error; err != nil {
+		c.JSON(404, gin.H{"error": "用户不存在"})
+		return
+	}
+
+	// 如果没有订阅令牌，生成一个
+	if user.SubscriptionURL == "" {
+		token := generateSubscriptionToken()
+		db.Model(&user).Update("subscription_url", token)
+		user.SubscriptionURL = token
+	}
+
+	// 构建完整的订阅 URL
+	subURL := buildSubscriptionURL(c, user.SubscriptionURL)
+
+	c.JSON(200, gin.H{
+		"token":   user.SubscriptionURL,
+		"url":     subURL,
+	})
+}
+
+func buildSubscriptionURL(c *gin.Context, token string) string {
+	scheme := "http"
+	if c.IsWebsocket() {
+		scheme = "ws"
+	}
+	// 检查是否通过 HTTPS 访问
+	if proto := c.GetHeader("X-Forwarded-Proto"); proto == "https" {
+		scheme = "https"
+	} else if c.Request.TLS != nil {
+		scheme = "https"
+	}
+
+	host := c.Request.Host
+	if host == "" {
+		host = "localhost:8080"
+	}
+
+	return fmt.Sprintf("%s://%s/sub/%s", scheme, host, token)
+}
+
+func buildClashConfig(nodeUsers []models.NodeUser) (string, error) {
+	var nodeInfoBuilder strings.Builder
+	var proxyNames []string
+
+	// 从磁盘读取模板文件
+	templateBytes, err := os.ReadFile("data/config.yaml")
+	if err != nil {
+		return "", err
+	}
+	templateContent := string(templateBytes)
+
+	// 检测模板中是否有中间节点组
+	hasMiddleNodeGroup := strings.Contains(templateContent, "中间节点")
+
+	// 构建节点 ID → 代理名称的映射，方便查找前置节点的代理名
+	nodeNameMap := make(map[uint]string)
+	for _, nu := range nodeUsers {
+		if nu.Node == nil {
+			continue
+		}
+		proxyName, _ := buildProxyName(nu, *nu.Node)
+		nodeNameMap[nu.Node.ID] = proxyName
+	}
+
+	for _, nu := range nodeUsers {
+		if nu.Node == nil {
+			continue
+		}
+		node := *nu.Node
+		proxyName, serverAddr := buildProxyName(nu, node)
+		proxyNames = append(proxyNames, proxyName)
+
+		// 获取不带前置节点的原始配置
+		baseConfig := buildProxyConfigSingle(nu, node, proxyName, serverAddr)
+		nodeInfoBuilder.WriteString(baseConfig)
+		nodeInfoBuilder.WriteString("\n")
+
+		// 如果配置了前置节点，生成链式代理
+		if node.ParentNodeType == "node" && node.ParentNodeId > 0 {
+			if parentName, ok := nodeNameMap[node.ParentNodeId]; ok {
+				chainedName := fmt.Sprintf("%s -> %s", proxyName, parentName)
+				proxyNames = append(proxyNames, chainedName)
+				chainedConfig := buildProxyConfigSingle(nu, node, chainedName, serverAddr)
+				chainedConfig = addDialerProxy(chainedConfig, parentName)
+				nodeInfoBuilder.WriteString(chainedConfig)
+				nodeInfoBuilder.WriteString("\n")
+			}
+		} else if node.ParentNodeType == "group" && hasMiddleNodeGroup {
+			chainedName := fmt.Sprintf("%s -> ♻️ 中间节点", proxyName)
+			proxyNames = append(proxyNames, chainedName)
+			chainedConfig := buildProxyConfigSingle(nu, node, chainedName, serverAddr)
+			chainedConfig = addDialerProxy(chainedConfig, "♻️ 中间节点")
+			nodeInfoBuilder.WriteString(chainedConfig)
+			nodeInfoBuilder.WriteString("\n")
+		}
+	}
+
+	// 构建节点名字列表（用于 proxy-groups 中的 proxies 条目）
+	var nodeNamesBuilder strings.Builder
+	for _, name := range proxyNames {
+		nodeNamesBuilder.WriteString(fmt.Sprintf("      - %s\n", name))
+	}
+
+	config := templateContent
+
+	// 替换 {{node_info}} 为用户的节点代理配置（去掉尾部换行）
+	nodeInfo := strings.TrimSuffix(nodeInfoBuilder.String(), "\n")
+	config = strings.ReplaceAll(config, "{{node_info}}", nodeInfo)
+
+	// 替换 {{node_name}} 为节点名字列表（去掉尾部换行）
+	nodeNames := strings.TrimSuffix(nodeNamesBuilder.String(), "\n")
+	config = strings.ReplaceAll(config, "{{node_name}}", nodeNames)
+
+	// 替换 {{free_url}}（模板中的 proxy-providers 占位符）
+	freeURL := GetFreeURL()
+	if freeURL != "" {
+		config = strings.ReplaceAll(config, "{{free_url}}", freeURL)
+	} else {
+		config = strings.ReplaceAll(config, "{{free_url}}", "")
+	}
+
+	return config, nil
+}
+
+func buildProxyName(nu models.NodeUser, node models.Node) (string, string) {
+	// 使用节点的 address 作为服务器地址
+	serverAddr := node.Address
+	if serverAddr == "" {
+		serverAddr = node.Server.Host
+	}
+	// 如果是回环地址，自动获取本机公网 IP 替代
+	serverAddr = resolveToLocalhost(serverAddr)
+	name := node.Remark
+	if name == "" {
+		name = node.Name
+	}
+	return name, serverAddr
+}
+
+// buildProxyConfigSingle 生成单个节点的 YAML 流式配置（单行）
+func buildProxyConfigSingle(nu models.NodeUser, node models.Node, name string, serverAddr string) string {
+	switch strings.ToLower(node.Protocol) {
+	case "vmess":
+		return buildVMessConfig(nu, node, name, serverAddr)
+	case "vless":
+		return buildVLESSConfig(nu, node, name, serverAddr)
+	case "trojan":
+		return buildTrojanConfig(nu, node, name, serverAddr)
+	case "shadowsocks":
+		return buildShadowsocksConfig(nu, node, name, serverAddr)
+	default:
+		return ""
+	}
+}
+
+// flowMap 将 key-value 对拼接为 YAML 流式映射: {k1: v1, k2: v2, ...}
+func flowMap(pairs []string) string {
+	return "  - {" + strings.Join(pairs, ", ") + "}"
+}
+
+// flowNestedMap 生成带嵌套花括号的 key-value 对: key: {k1: v1, k2: v2}
+func flowNestedMap(key string, pairs []string) string {
+	return fmt.Sprintf("%s: {%s}", key, strings.Join(pairs, ", "))
+}
+
+func buildVMessConfig(nu models.NodeUser, node models.Node, name string, serverAddr string) string {
+	transport := strings.ToLower(node.Transport)
+	if transport == "" {
+		transport = "tcp"
+	}
+
+	pairs := []string{
+		fmt.Sprintf("name: \"%s\"", name),
+		fmt.Sprintf("type: vmess"),
+		fmt.Sprintf("server: %s", serverAddr),
+		fmt.Sprintf("port: %d", node.Port),
+		fmt.Sprintf("uuid: %s", nu.UUID),
+		fmt.Sprintf("alterId: %d", node.AlterID),
+		"cipher: auto",
+		"udp: true",
+	}
+
+	// 网络类型
+	if transport == "ws" {
+		pairs = append(pairs, fmt.Sprintf("ws-path: %s", node.Path))
+		if node.Host != "" {
+			pairs = append(pairs, flowNestedMap("ws-opts", []string{flowNestedMap("headers", []string{fmt.Sprintf("Host: %s", node.Host)})}))
+		}
+	} else if transport == "grpc" {
+		pairs = append(pairs, fmt.Sprintf("grpc-service-name: %s", node.ServiceName))
+	} else if transport == "httpupgrade" {
+		host := node.HTTPUpHost
+		if host == "" {
+			host = node.Host
+		}
+		inner := []string{fmt.Sprintf("path: %s", node.Path)}
+		if host != "" {
+			inner = append(inner, flowNestedMap("headers", []string{fmt.Sprintf("Host: %s", host)}))
+		}
+		pairs = append(pairs, flowNestedMap("httpupgrade-opts", inner))
+	} else if transport == "splithttp" || transport == "xhttp" {
+		inner := []string{fmt.Sprintf("path: %s", node.Path)}
+		if node.Host != "" {
+			inner = append(inner, flowNestedMap("headers", []string{fmt.Sprintf("Host: %s", node.Host)}))
+		}
+		pairs = append(pairs, flowNestedMap("splithttp-opts", inner))
+	}
+
+	// TLS / REALITY
+	streamSecurity := strings.ToLower(node.StreamSecurity)
+	if streamSecurity == "tls" || node.TLS {
+		pairs = append(pairs, "tls: true")
+		pairs = append(pairs, fmt.Sprintf("skip-cert-verify: %v", node.AllowInsecure))
+		sni := node.SNI
+		if sni == "" {
+			sni = node.Host
+		}
+		if sni != "" {
+			pairs = append(pairs, fmt.Sprintf("servername: %s", sni))
+		}
+		if node.Fingerprint != "" {
+			pairs = append(pairs, fmt.Sprintf("client-fingerprint: %s", node.Fingerprint))
+		}
+	} else if streamSecurity == "reality" {
+		pairs = append(pairs, writeRealityPairs(node)...)
+	}
+
+	return flowMap(pairs)
+}
+
+func buildVLESSConfig(nu models.NodeUser, node models.Node, name string, serverAddr string) string {
+	transport := strings.ToLower(node.Transport)
+	if transport == "" {
+		transport = "tcp"
+	}
+
+	pairs := []string{
+		fmt.Sprintf("name: \"%s\"", name),
+		"type: vless",
+		fmt.Sprintf("server: %s", serverAddr),
+		fmt.Sprintf("port: %d", node.Port),
+		fmt.Sprintf("uuid: %s", nu.UUID),
+		fmt.Sprintf("network: %s", transport),
+		"udp: true",
+	}
+
+	flow := nu.Flow
+	if flow == "" {
+		flow = node.Flow
+	}
+	if flow != "" {
+		pairs = append(pairs, fmt.Sprintf("flow: %s", flow))
+	}
+
+	// 传输层参数
+	if transport == "ws" {
+		inner := []string{fmt.Sprintf("path: %s", node.Path)}
+		if node.Host != "" {
+			inner = append(inner, flowNestedMap("headers", []string{fmt.Sprintf("Host: %s", node.Host)}))
+		}
+		pairs = append(pairs, flowNestedMap("ws-opts", inner))
+	} else if transport == "grpc" {
+		pairs = append(pairs, flowNestedMap("grpc-opts", []string{fmt.Sprintf("grpc-service-name: %s", node.ServiceName)}))
+	} else if transport == "httpupgrade" {
+		host := node.HTTPUpHost
+		if host == "" {
+			host = node.Host
+		}
+		inner := []string{fmt.Sprintf("path: %s", node.Path)}
+		if host != "" {
+			inner = append(inner, flowNestedMap("headers", []string{fmt.Sprintf("Host: %s", host)}))
+		}
+		pairs = append(pairs, flowNestedMap("httpupgrade-opts", inner))
+	} else if transport == "splithttp" || transport == "xhttp" {
+		inner := []string{fmt.Sprintf("path: %s", node.Path)}
+		if node.Host != "" {
+			inner = append(inner, flowNestedMap("headers", []string{fmt.Sprintf("Host: %s", node.Host)}))
+		}
+		pairs = append(pairs, flowNestedMap("splithttp-opts", inner))
+	}
+
+	// TLS / REALITY
+	streamSecurity := strings.ToLower(node.StreamSecurity)
+	if streamSecurity == "tls" || node.TLS {
+		pairs = append(pairs, "tls: true")
+		pairs = append(pairs, fmt.Sprintf("skip-cert-verify: %v", node.AllowInsecure))
+		sni := node.SNI
+		if sni == "" {
+			sni = node.Host
+		}
+		if sni != "" {
+			pairs = append(pairs, fmt.Sprintf("servername: %s", sni))
+		}
+		if node.Fingerprint != "" {
+			pairs = append(pairs, fmt.Sprintf("client-fingerprint: %s", node.Fingerprint))
+		}
+	} else if streamSecurity == "reality" {
+		pairs = append(pairs, writeRealityPairs(node)...)
+	}
+
+	return flowMap(pairs)
+}
+
+func buildTrojanConfig(nu models.NodeUser, node models.Node, name string, serverAddr string) string {
+	transport := strings.ToLower(node.Transport)
+	if transport == "" {
+		transport = "tcp"
+	}
+
+	pairs := []string{
+		fmt.Sprintf("name: \"%s\"", name),
+		"type: trojan",
+		fmt.Sprintf("server: %s", serverAddr),
+		fmt.Sprintf("port: %d", node.Port),
+		fmt.Sprintf("password: %s", nu.UUID),
+		"udp: true",
+	}
+
+	// Flow（与 VLESS 一致：优先 NodeUser，其次 Node）
+	flow := nu.Flow
+	if flow == "" {
+		flow = node.Flow
+	}
+	if flow != "" {
+		pairs = append(pairs, fmt.Sprintf("flow: %s", flow))
+	}
+
+	// 传输层参数
+	if transport == "ws" {
+		pairs = append(pairs, "network: ws")
+		inner := []string{fmt.Sprintf("path: %s", node.Path)}
+		if node.Host != "" {
+			inner = append(inner, flowNestedMap("headers", []string{fmt.Sprintf("Host: %s", node.Host)}))
+		}
+		pairs = append(pairs, flowNestedMap("ws-opts", inner))
+	} else if transport == "grpc" {
+		pairs = append(pairs, "network: grpc")
+		pairs = append(pairs, flowNestedMap("grpc-opts", []string{fmt.Sprintf("grpc-service-name: %s", node.ServiceName)}))
+	} else if transport == "httpupgrade" {
+		pairs = append(pairs, "network: httpupgrade")
+		host := node.HTTPUpHost
+		if host == "" {
+			host = node.Host
+		}
+		inner := []string{fmt.Sprintf("path: %s", node.Path)}
+		if host != "" {
+			inner = append(inner, flowNestedMap("headers", []string{fmt.Sprintf("Host: %s", host)}))
+		}
+		pairs = append(pairs, flowNestedMap("httpupgrade-opts", inner))
+	} else if transport == "splithttp" || transport == "xhttp" {
+		pairs = append(pairs, "network: splithttp")
+		inner := []string{fmt.Sprintf("path: %s", node.Path)}
+		if node.Host != "" {
+			inner = append(inner, flowNestedMap("headers", []string{fmt.Sprintf("Host: %s", node.Host)}))
+		}
+		pairs = append(pairs, flowNestedMap("splithttp-opts", inner))
+	}
+
+	// TLS / REALITY
+	streamSecurity := strings.ToLower(node.StreamSecurity)
+	if streamSecurity == "tls" || node.TLS {
+		pairs = append(pairs, "tls: true")
+		pairs = append(pairs, fmt.Sprintf("skip-cert-verify: %v", node.AllowInsecure))
+		sni := node.SNI
+		if sni == "" {
+			sni = node.Host
+		}
+		if sni != "" {
+			pairs = append(pairs, fmt.Sprintf("servername: %s", sni))
+		}
+		if node.Fingerprint != "" {
+			pairs = append(pairs, fmt.Sprintf("client-fingerprint: %s", node.Fingerprint))
+		}
+	} else if streamSecurity == "reality" {
+		pairs = append(pairs, writeRealityPairs(node)...)
+	}
+
+	return flowMap(pairs)
+}
+
+func buildShadowsocksConfig(nu models.NodeUser, node models.Node, name string, serverAddr string) string {
+	method := node.Method
+	if method == "" {
+		method = "aes-256-gcm"
+	}
+
+	pairs := []string{
+		fmt.Sprintf("name: \"%s\"", name),
+		"type: ss",
+		fmt.Sprintf("server: %s", serverAddr),
+		fmt.Sprintf("port: %d", node.Port),
+		fmt.Sprintf("cipher: %s", method),
+		fmt.Sprintf("password: %s", nu.UUID),
+		"udp: true",
+	}
+
+	return flowMap(pairs)
+}
+
+func generateSubscriptionToken() string {
+	b := make([]byte, 16)
+	rand.Read(b)
+	return fmt.Sprintf("%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10])
+}
+
+// writeRealityPairs 生成 REALITY 配置的 key-value 对
+func writeRealityPairs(node models.Node) []string {
+	pairs := []string{"tls: true"}
+
+	if node.RealityServerNames != "" {
+		names := strings.Split(node.RealityServerNames, ",")
+		serverName := strings.TrimSpace(names[0])
+		if serverName != "" {
+			pairs = append(pairs, fmt.Sprintf("servername: %s", serverName))
+		}
+	}
+
+	if node.RealityPublicKey != "" || node.RealityShortID != "" {
+		inner := []string{}
+		if node.RealityPublicKey != "" {
+			inner = append(inner, fmt.Sprintf("public-key: %s", node.RealityPublicKey))
+		}
+		shortID := node.RealityShortID
+		if idx := strings.Index(shortID, ","); idx != -1 {
+			shortID = strings.TrimSpace(shortID[:idx])
+		}
+		if shortID != "" {
+			inner = append(inner, fmt.Sprintf("short-id: %s", shortID))
+		}
+		pairs = append(pairs, flowNestedMap("reality-opts", inner))
+	}
+
+	if node.Fingerprint != "" {
+		pairs = append(pairs, fmt.Sprintf("client-fingerprint: %s", node.Fingerprint))
+	}
+
+	return pairs
+}
+
+// addDialerProxy 在流式映射末尾添加 dialer-proxy 字段
+func addDialerProxy(config, proxyName string) string {
+	// config 格式: "  - {...}"
+	// 在闭合 } 前插入 dialer-proxy
+	idx := strings.LastIndex(config, "}")
+	if idx == -1 {
+		return config
+	}
+	return config[:idx] + fmt.Sprintf(", dialer-proxy: \"%s\"", proxyName) + config[idx:]
+}
+
+// publicIPCache 缓存获取到的公网 IP，避免每次生成订阅都请求外部接口
+var publicIPCache struct {
+	sync.Once
+	ip string
+}
+
+// isLoopback 判断地址是否为回环地址
+func isLoopback(addr string) bool {
+	addr = strings.TrimSpace(addr)
+	if addr == "127.0.0.1" || addr == "::1" || addr == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(addr)
+	if ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
+}
+
+// resolveToLocalhost 当地址是回环地址时，自动获取本机公网 IP 替代
+func resolveToLocalhost(addr string) string {
+	if !isLoopback(addr) {
+		return addr
+	}
+
+	// 只请求一次，缓存结果
+	publicIPCache.Do(func() {
+		publicIPCache.ip = fetchPublicIP()
+	})
+
+	if publicIPCache.ip != "" {
+		return publicIPCache.ip
+	}
+	return addr
+}
+
+// fetchPublicIP 通过外部 API 获取本机公网 IP
+func fetchPublicIP() string {
+	services := []string{
+		"https://api.ipify.org",
+		"https://ifconfig.me/ip",
+		"https://icanhazip.com",
+	}
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	for _, url := range services {
+		resp, err := client.Get(url)
+		if err != nil {
+			continue
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			continue
+		}
+		ip := strings.TrimSpace(string(body))
+		if net.ParseIP(ip) != nil {
+			return ip
+		}
+	}
+	return ""
+}

@@ -43,7 +43,7 @@
       <el-col :span="12">
         <el-card>
           <template #header>最近活动</template>
-          <el-timeline>
+          <el-timeline v-if="recentLogs.length > 0">
             <el-timeline-item
               v-for="log in recentLogs"
               :key="log.id"
@@ -53,12 +53,13 @@
               {{ log.action }} - {{ log.target }}
             </el-timeline-item>
           </el-timeline>
+          <el-empty v-else description="暂无活动记录" :image-size="80" />
         </el-card>
       </el-col>
       <el-col :span="12">
         <el-card>
           <template #header>服务器状态</template>
-          <el-table :data="serverStatus" style="width: 100%">
+          <el-table v-if="serverStatus.length > 0" :data="serverStatus" style="width: 100%">
             <el-table-column prop="name" label="服务器名称" />
             <el-table-column prop="isOnline" label="状态" width="100">
               <template #default="{ row }">
@@ -67,8 +68,15 @@
                 </el-tag>
               </template>
             </el-table-column>
-            <el-table-column prop="xrayVersion" label="Xray 版本" />
+            <el-table-column prop="isEnabled" label="启用" width="100">
+              <template #default="{ row }">
+                <el-tag :type="row.isEnabled ? 'success' : 'info'">
+                  {{ row.isEnabled ? '已启用' : '已禁用' }}
+                </el-tag>
+              </template>
+            </el-table-column>
           </el-table>
+          <el-empty v-else description="暂无服务器" :image-size="80" />
         </el-card>
       </el-col>
     </el-row>
@@ -77,25 +85,71 @@
 
 <script setup lang="ts">
 import { ref, onMounted } from 'vue'
-import { statsAPI } from '@/api'
+import { statsAPI, serverAPI } from '@/api'
 import { User, Monitor, Connection, CircleCheckFilled } from '@element-plus/icons-vue'
 
-const stats = ref({
+interface OverviewStats {
+  totalUsers: number
+  totalServers: number
+  totalNodes: number
+  onlineNodes: number
+}
+
+interface OperationLog {
+  id: number
+  userId: number
+  username: string
+  action: string
+  target: string
+  details: string
+  ip: string
+  createdAt: string
+}
+
+interface ServerStatus {
+  id: number
+  name: string
+  isOnline: boolean
+  isEnabled: boolean
+}
+
+const stats = ref<OverviewStats>({
   totalUsers: 0,
   totalServers: 0,
   totalNodes: 0,
   onlineNodes: 0,
 })
 
-const recentLogs = ref<any[]>([])
-const serverStatus = ref<any[]>([])
+const recentLogs = ref<OperationLog[]>([])
+const serverStatus = ref<ServerStatus[]>([])
 
 onMounted(async () => {
   try {
     const data = await statsAPI.getOverview()
-    stats.value = data
+    stats.value = data as OverviewStats
   } catch (error) {
-    console.error(error)
+    console.error('Failed to load overview stats:', error)
+  }
+
+  try {
+    const logs = await statsAPI.getRecentLogs()
+    recentLogs.value = Array.isArray(logs) ? logs : []
+  } catch (error) {
+    console.error('Failed to load recent logs:', error)
+  }
+
+  try {
+    const servers = await serverAPI.list()
+    serverStatus.value = Array.isArray(servers)
+      ? servers.map((s: { id: number; name: string; isOnline: boolean; isEnabled: boolean }) => ({
+          id: s.id,
+          name: s.name,
+          isOnline: s.isOnline,
+          isEnabled: s.isEnabled,
+        }))
+      : []
+  } catch (error) {
+    console.error('Failed to load server status:', error)
   }
 })
 </script>

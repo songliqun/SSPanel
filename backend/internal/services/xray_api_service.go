@@ -96,7 +96,7 @@ func (s *XrayAPIService) DeleteService(c *gin.Context) {
 	c.JSON(200, gin.H{"message": "Service deleted successfully"})
 }
 
-// TestServiceConnection 测试Xray gRPC API服务连接 — 通过 ListInbounds 验证
+// TestServiceConnection 测试Xray gRPC API服务连接 — 返回详细结果（含延迟）
 func (s *XrayAPIService) TestServiceConnection(c *gin.Context) {
 	id := c.Param("id")
 	db := database.GetDB()
@@ -105,11 +105,9 @@ func (s *XrayAPIService) TestServiceConnection(c *gin.Context) {
 	db.First(&server, id)
 
 	if server.ID == 0 {
-		c.JSON(404, gin.H{"error": "Service not found"})
+		c.JSON(404, gin.H{"error": "Service not found", "success": false})
 		return
 	}
-
-	log.Printf("[TestService] Testing Xray gRPC API: %s (host: %s, port: %d)", server.Name, server.Host, server.XrayAPIPort)
 
 	// 使用Xray gRPC客户端测试连接
 	apiConfig := XrayAPIConfig{
@@ -120,27 +118,83 @@ func (s *XrayAPIService) TestServiceConnection(c *gin.Context) {
 
 	client, err := NewXrayAPIClient(apiConfig)
 	if err != nil {
-		c.JSON(500, gin.H{"error": fmt.Sprintf("Failed to create API client: %v", err)})
+		c.JSON(500, gin.H{
+			"success": false,
+			"error":   fmt.Sprintf("Failed to create API client: %v", err),
+		})
 		return
 	}
 	defer client.Close()
 
-	// 通过 ListInbounds 获取入站列表来验证连接
-	inbounds, err := client.ListInbounds()
+	// 使用详细测试方法（含延迟测量）
+	result, err := client.TestConnectionDetail()
 	if err != nil {
-		c.JSON(500, gin.H{"error": fmt.Sprintf("Failed to connect to Xray gRPC: %v. Make sure Xray is running on this server with gRPC API enabled on port %d.", err, server.XrayAPIPort)})
+		c.JSON(500, gin.H{
+			"success": false,
+			"error":   fmt.Sprintf("Failed to connect to Xray gRPC: %v. Make sure Xray is running on this server with gRPC API enabled on port %d.", err, server.XrayAPIPort),
+		})
 		return
 	}
 
 	// 更新服务器在线状态
 	db.Model(&server).Update("is_online", true)
 
-	log.Printf("[TestService] Xray gRPC API healthy: %s (inbounds: %v)", server.Name, inbounds)
+	// 从 DB 加载节点数据，补充 sniffing 等 protobuf 不包含的信息
+	enrichInboundsWithNodeData(db, server.ID, result.Inbounds)
+
+	// 构建入站 tag 列表
+	inboundTags := make([]string, len(result.Inbounds))
+	for j, ib := range result.Inbounds {
+		inboundTags[j] = ib.Tag
+	}
+
 	c.JSON(200, gin.H{
-		"message":  fmt.Sprintf("Xray gRPC API connection successful, found %d inbound(s)", len(inbounds)),
-		"inbounds": inbounds,
-		"server":   server,
+		"success":      true,
+		"message":      fmt.Sprintf("Xray gRPC API connection successful, found %d inbound(s) and %d node(s)", len(result.Inbounds), len(result.NodeInbounds)),
+		"latencyMs":    result.LatencyMs,
+		"timestamp":    result.Timestamp,
+		"totalUsers":   result.TotalUsers,
+		"inbounds":     result.Inbounds,
+		"nodeInbounds": result.NodeInbounds,
+		"inbound_tags": inboundTags,
+		"users":        result.Users,
+		"server":       server,
 	})
+}
+
+// enrichInboundsWithNodeData 从 DB 节点数据补充 sniffing 等 Xray gRPC API 不返回的信息
+func enrichInboundsWithNodeData(db *gorm.DB, serverID uint, inbounds []*InboundDetail) {
+	var nodes []models.Node
+	db.Where("server_id = ? AND enable = ?", serverID, true).Find(&nodes)
+
+	tagToNode := make(map[string]models.Node)
+	for _, n := range nodes {
+		tag := nodeToInboundTag(n)
+		tagToNode[tag] = n
+	}
+
+	for _, ib := range inbounds {
+		node, ok := tagToNode[ib.Tag]
+		if ok {
+			// 补充 sniffing 信息（Xray gRPC API 不返回）—— 优先使用 DB 中节点的数据
+			ib.Sniffing = &SniffingConfig{
+				Enabled:   true,
+				RouteOnly: node.SniffingRouteOnly,
+			}
+			if node.SniffingDestOverride != "" {
+				ib.Sniffing.DestOverride = splitAndTrim(node.SniffingDestOverride)
+			} else {
+				ib.Sniffing.DestOverride = []string{"http", "tls", "quic"}
+			}
+		} else if ib.Sniffing == nil {
+			// DB 中未匹配到节点（可能未启用或未关联），设置默认 sniffing
+			ib.Sniffing = &SniffingConfig{
+				Enabled:      true,
+				RouteOnly:    true,
+				DestOverride: []string{"http", "tls"},
+			}
+		}
+	}
 }
 
 // SyncServiceToXray 将配置同步到Xray gRPC API服务（API 路由处理器）
@@ -247,36 +301,42 @@ func (s *XrayAPIService) syncAllNodesToXray(client *XrayAPIClient, db *gorm.DB, 
 		var enabledUsers []models.NodeUser
 		db.Where("node_id = ? AND enable = ?", node.ID, true).Find(&enabledUsers)
 
-		dbEmailSet := make(map[string]bool)
+		dbUUIDSet := make(map[string]bool)
 		for _, u := range enabledUsers {
-			dbEmailSet[u.Email] = true
+			dbUUIDSet[u.UUID] = true
 		}
 
 		// 添加新用户
 		for _, u := range enabledUsers {
-			if !existingUserSet[u.Email] {
+			if !existingUserSet[u.UUID] {
+				// 优先使用 NodeUser.Flow，若为空则回退到 Node.Flow
+				userFlow := u.Flow
+				if userFlow == "" {
+					userFlow = node.Flow
+				}
 				info := NodeUserInfo{
-					Email:    u.Email,
-					Flow:     u.Flow,
-					Protocol: node.Protocol,
+					Email:     u.UUID,
+					Flow:      userFlow,
+					Protocol:  node.Protocol,
+					UserLevel: node.UserLevel,
 				}
 				if err := client.AlterInboundAddUser(inboundTag, info); err != nil {
-					log.Printf("[Sync] Failed to add user %s to %s: %v", u.Email, inboundTag, err)
+					log.Printf("[Sync] Failed to add user %s (%s) to %s: %v", u.Email, u.UUID, inboundTag, err)
 				} else {
 					totalAdded++
-					existingUserSet[u.Email] = true
+					existingUserSet[u.UUID] = true
 				}
 			}
 		}
 
 		// 删除多余用户
-		for email := range existingUserSet {
-			if !dbEmailSet[email] {
-				if err := client.AlterInboundRemoveUser(inboundTag, email); err != nil {
-					log.Printf("[Sync] Failed to remove user %s from %s: %v", email, inboundTag, err)
+		for uuid := range existingUserSet {
+			if !dbUUIDSet[uuid] {
+				if err := client.AlterInboundRemoveUser(inboundTag, uuid); err != nil {
+					log.Printf("[Sync] Failed to remove user %s from %s: %v", uuid, inboundTag, err)
 				} else {
 					totalRemoved++
-					delete(existingUserSet, email)
+					delete(existingUserSet, uuid)
 				}
 			}
 		}
@@ -323,6 +383,7 @@ func nodeToInboundInfo(node models.Node) NodeInboundInfo {
 		Name:           node.Name,
 		Protocol:       node.Protocol,
 		Address:        node.Address,
+		Listen:         node.Listen,
 		Port:           node.Port,
 		Transport:      node.Transport,
 		Path:           node.Path,
@@ -330,6 +391,39 @@ func nodeToInboundInfo(node models.Node) NodeInboundInfo {
 		TLS:            node.TLS,
 		SNI:            node.SNI,
 		StreamSecurity: node.StreamSecurity,
+		// TLS/REALITY 高级参数
+		Fingerprint:   node.Fingerprint,
+		ALPN:          node.ALPN,
+		AllowInsecure: node.AllowInsecure,
+		RealityDest:   node.RealityDest,
+		RealityXver:   node.RealityXver,
+		RealityShortID: node.RealityShortID,
+		RealitySpiderX:   node.RealitySpiderX,
+		RealityPrivateKey: node.RealityPrivateKey,
+		RealityServerNames: node.RealityServerNames,
+		// Sniffing
+		SniffingEnabled:      node.SniffingEnabled,
+		SniffingDestOverride: node.SniffingDestOverride,
+		SniffingRouteOnly:    node.SniffingRouteOnly,
+		// 传输层高级参数
+		ServiceName:   node.ServiceName,
+		HeaderType:    node.HeaderType,
+		QuicSecurity:  node.QuicSecurity,
+		QuicKey:       node.QuicKey,
+		QuicType:      node.QuicType,
+		GrpcMultiMode: node.GrpcMultiMode,
+		GrpcIdleTimeout: node.GrpcIdleTimeout,
+		GrpcHealthCheck: node.GrpcHealthCheck,
+		GrpcPermitWithoutStream: node.GrpcPermitWithoutStream,
+		HTTPUpHost:    node.HTTPUpHost,
+		HTTPUpPath:    node.HTTPUpPath,
+		XHTTPMode:     node.XHTTPMode,
+		XHTTPPRName:   node.XHTTPPRName,
+		XHTTPExtra:    node.XHTTPExtra,
+		// 协议特定参数
+		Method:      node.Method,
+		UserLevel:   node.UserLevel,
+		TrojanFlood: node.TrojanFlood,
 	}
 }
 
@@ -341,7 +435,7 @@ func (s *XrayAPIService) AddNodeToXray(node *models.Node) {
 	db := database.GetDB()
 	client, err := s.getXrayClient(db, node.ServerID)
 	if err != nil {
-		log.Printf("[AddNode] %v", err)
+		log.Printf("[AddNode] Failed to get Xray client for node %s: %v", node.Name, err)
 		return
 	}
 	defer client.Close()
@@ -351,14 +445,12 @@ func (s *XrayAPIService) AddNodeToXray(node *models.Node) {
 
 	// 添加入站
 	if err := client.AddInbound(inboundInfo); err != nil {
-		log.Printf("[AddNode] Failed to create inbound %s: %v", inboundTag, err)
+		log.Printf("[AddNode] Failed to create inbound %s for node %s: %v", inboundTag, node.Name, err)
 		return
 	}
-	log.Printf("[AddNode] Created inbound %s for node %s", inboundTag, node.Name)
 
 	// 同步用户
 	s.syncNodeUsers(client, *node)
-	log.Printf("[AddNode] Node %s added to Xray successfully", node.Name)
 }
 
 // RemoveNodeFromXray 从 Xray 移除节点入站（供 NodeService.DeleteNode 调用）
@@ -381,18 +473,18 @@ func (s *XrayAPIService) RemoveNodeFromXray(node *models.Node) {
 		log.Printf("[RemoveNode] Failed to remove inbound %s: %v", inboundTag, err)
 		return
 	}
-	log.Printf("[RemoveNode] Node %s (inbound %s) removed from Xray", node.Name, inboundTag)
-}
+	}
 
 // UpdateNodeInXray 更新节点（重建入站 + 同步用户）
 func (s *XrayAPIService) UpdateNodeInXray(node *models.Node) {
 	if node.ServerID == 0 {
+		log.Printf("[UpdateNode] Node %s (id=%d): ServerID is 0, skipping Xray sync", node.Name, node.ID)
 		return
 	}
 	db := database.GetDB()
 	client, err := s.getXrayClient(db, node.ServerID)
 	if err != nil {
-		log.Printf("[UpdateNode] %v", err)
+		log.Printf("[UpdateNode] Node %s (id=%d, serverId=%d): Failed to get Xray client: %v", node.Name, node.ID, node.ServerID, err)
 		return
 	}
 	defer client.Close()
@@ -400,16 +492,18 @@ func (s *XrayAPIService) UpdateNodeInXray(node *models.Node) {
 	inboundTag := nodeToInboundTag(*node)
 
 	// 先删除旧入站，再创建新的
-	_ = client.RemoveInbound(inboundTag) // 忽略错误（可能不存在）
+	if err := client.RemoveInbound(inboundTag); err != nil {
+		log.Printf("[UpdateNode] Node %s: Failed to remove old inbound %s (may not exist): %v", node.Name, inboundTag, err)
+	}
 	inboundInfo := nodeToInboundInfo(*node)
 	if err := client.AddInbound(inboundInfo); err != nil {
-		log.Printf("[UpdateNode] Failed to recreate inbound %s: %v", inboundTag, err)
+		log.Printf("[UpdateNode] Node %s (id=%d): Failed to create inbound %s: %v", node.Name, node.ID, inboundTag, err)
 		return
 	}
+	log.Printf("[UpdateNode] Node %s (id=%d): Inbound %s created successfully in Xray", node.Name, node.ID, inboundTag)
 
 	// 重新同步用户
 	s.syncNodeUsers(client, *node)
-	log.Printf("[UpdateNode] Node %s updated in Xray", node.Name)
 }
 
 // ToggleNodeInXray 切换节点启用状态
@@ -435,18 +529,16 @@ func (s *XrayAPIService) ToggleNodeInXray(node *models.Node) {
 			return
 		}
 		s.syncNodeUsers(client, *node)
-		log.Printf("[ToggleNode] Node %s enabled in Xray", node.Name)
 	} else {
 		// 禁用：移除入站
 		if err := client.RemoveInbound(inboundTag); err != nil {
 			log.Printf("[ToggleNode] Failed to remove inbound %s: %v", inboundTag, err)
 			return
 		}
-		log.Printf("[ToggleNode] Node %s disabled in Xray", node.Name)
 	}
 }
 
-// syncNodeUsers 同步单个节点的用户到 Xray
+// syncNodeUsers 同步单个节点的用户到 Xray（需要已有 XrayAPIClient）
 func (s *XrayAPIService) syncNodeUsers(client *XrayAPIClient, node models.Node) {
 	inboundTag := nodeToInboundTag(node)
 
@@ -466,20 +558,56 @@ func (s *XrayAPIService) syncNodeUsers(client *XrayAPIClient, node models.Node) 
 
 	added := 0
 	for _, u := range enabledUsers {
-		if !existingSet[u.Email] {
+		if !existingSet[u.UUID] {
+			// 优先使用 NodeUser.Flow，若为空则回退到 Node.Flow
+			userFlow := u.Flow
+			if userFlow == "" {
+				userFlow = node.Flow
+			}
 			info := NodeUserInfo{
-				Email:    u.Email,
-				Flow:     u.Flow,
-				Protocol: node.Protocol,
+				Email:     u.UUID,
+				Flow:      userFlow,
+				Protocol:  node.Protocol,
+				UserLevel: node.UserLevel,
 			}
 			if err := client.AlterInboundAddUser(inboundTag, info); err != nil {
-				log.Printf("[SyncUsers] Failed to add %s to %s: %v", u.Email, inboundTag, err)
+				log.Printf("[SyncUsers] Failed to add %s (%s) to %s: %v", u.Email, u.UUID, inboundTag, err)
 			} else {
 				added++
 			}
 		}
 	}
 	log.Printf("[SyncUsers] Node %s: +%d users synced", node.Name, added)
+}
+
+// SyncNodeUsersByID 根据节点 ID 同步该节点的用户到 Xray（公共方法，自动创建连接）
+func (s *XrayAPIService) SyncNodeUsersByID(nodeID uint) error {
+	db := database.GetDB()
+
+	var node models.Node
+	if err := db.First(&node, nodeID).Error; err != nil {
+		log.Printf("[SyncNodeUsers] Node %d not found", nodeID)
+		return fmt.Errorf("node %d not found", nodeID)
+	}
+	if !node.Enable {
+		log.Printf("[SyncNodeUsers] Node %d is not enabled, skipping sync", nodeID)
+		return fmt.Errorf("node %d is not enabled", nodeID)
+	}
+	if node.ServerID == 0 {
+		log.Printf("[SyncNodeUsers] Node %d has no server, skipping sync", nodeID)
+		return fmt.Errorf("node %d has no server", nodeID)
+	}
+
+	client, err := s.getXrayClient(db, node.ServerID)
+	if err != nil {
+		log.Printf("[SyncNodeUsers] Failed to connect to Xray: %v", err)
+		return fmt.Errorf("failed to connect to Xray: %w", err)
+	}
+	defer client.Close()
+
+	s.syncNodeUsers(client, node)
+	log.Printf("[SyncNodeUsers] Node %d synced successfully", nodeID)
+	return nil
 }
 
 // getXrayClient 创建 Xray API 客户端（内部工具方法）

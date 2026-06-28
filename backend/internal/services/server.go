@@ -95,7 +95,7 @@ func (s *ServerService) DeleteServer(c *gin.Context) {
 	c.JSON(200, gin.H{"message": "Service deleted successfully"})
 }
 
-// TestServerConnection 测试Xray API服务连接
+// TestServerConnection 测试Xray API服务连接（返回详细结果）
 func (s *ServerService) TestServerConnection(c *gin.Context) {
 	id := c.Param("id")
 	db := database.GetDB()
@@ -104,7 +104,7 @@ func (s *ServerService) TestServerConnection(c *gin.Context) {
 	db.First(&server, id)
 
 	if server.ID == 0 {
-		c.JSON(404, gin.H{"error": "Service not found"})
+		c.JSON(404, gin.H{"error": "Service not found", "success": false})
 		return
 	}
 
@@ -120,26 +120,171 @@ func (s *ServerService) TestServerConnection(c *gin.Context) {
 	client, err := NewXrayAPIClient(apiConfig)
 	if err != nil {
 		log.Printf("[TestConnection] Failed to create client: %v", err)
-		c.JSON(500, gin.H{"error": fmt.Sprintf("Failed to create API client: %v", err)})
+		c.JSON(500, gin.H{
+			"success": false,
+			"error":   fmt.Sprintf("Failed to create API client: %v", err),
+		})
 		return
 	}
 	defer client.Close()
 
-	// 通过 ListInbounds 获取入站列表来判断健康状态
-	inbounds, err := client.ListInbounds()
+	// 使用详细测试方法（含延迟测量）
+	result, err := client.TestConnectionDetail()
 	if err != nil {
 		log.Printf("[TestConnection] Connection test failed: %v", err)
-		c.JSON(500, gin.H{"error": fmt.Sprintf("Failed to connect to Xray API: %v. Make sure Xray is running on this server with API enabled on port %d.", err, server.XrayAPIPort)})
+		c.JSON(500, gin.H{
+			"success": false,
+			"error":   fmt.Sprintf("Failed to connect to Xray API: %v. Make sure Xray is running on this server with API enabled on port %d.", err, server.XrayAPIPort),
+		})
 		return
 	}
 
 	// 更新服务器在线状态
 	db.Model(&server).Update("is_online", true)
 
-	log.Printf("[TestConnection] Connection test passed for server: %s (inbounds: %v)", server.Name, inbounds)
+	// 从 Xray stats API 获取实际运行中的用户和流量
+	// Xray 的 ListInbounds 不返回动态添加的用户，需要用 stats 来获取
+	allTraffic, _ := client.GetAllUserTraffic(false)
+	trafficMap := make(map[string]*UserTraffic)
+	for _, t := range allTraffic {
+		trafficMap[t.Email] = t
+	}
+
+	// 查询该服务器下所有节点的 NodeUser，建立 UUID -> NodeUser 映射
+	var nodes []models.Node
+	db.Where("server_id = ?", server.ID).Find(&nodes)
+
+	uuidToNodeUser := make(map[string]models.NodeUser)
+	for _, n := range nodes {
+		var nus []models.NodeUser
+		db.Where("node_id = ? AND enable = ?", n.ID, true).Find(&nus)
+		for _, nu := range nus {
+			if nu.UUID != "" {
+				uuidToNodeUser[nu.UUID] = nu
+			}
+		}
+	}
+
+	// 构建 tag -> nodeID/protocol 映射
+	type nodeInfo struct {
+		id       uint
+		protocol string
+	}
+	tagToNodeInfo := make(map[string]nodeInfo)
+	for _, n := range nodes {
+		tag := n.Name
+		if tag == "" {
+			tag = fmt.Sprintf("node-%d", n.ID)
+		}
+		tagToNodeInfo[tag] = nodeInfo{id: n.ID, protocol: n.Protocol}
+	}
+
+	// 把 Xray stats 中的用户按入站分组（通过 NodeUser 的 UUID 反向查找节点）
+	// 同时把数据库中 NodeUser 但不在 stats 中的也加上（刚添加的用户）
+	seenUUIDs := make(map[string]bool)
+	for uuid, nu := range uuidToNodeUser {
+		seenUUIDs[uuid] = false // 初始为 false，后面会被 stats 中的命中标记
+
+		// 找到节点对应的入站 tag
+		nodeData := tagToNodeInfo[getNodeTag(nu.NodeID, nodes)]
+		if nodeData.id == 0 {
+			continue
+		}
+
+		// 检查该 UUID 是否在 Xray stats 中存在
+		if t, ok := trafficMap[uuid]; ok {
+			seenUUIDs[uuid] = true
+			// 添加到对应入站
+			for _, ib := range result.NodeInbounds {
+				if ib.Tag == getNodeTag(nu.NodeID, nodes) {
+					if ib.Settings == nil {
+						ib.Settings = &InboundSettings{}
+					}
+					ci := ClientInfo{
+						ID:    uuid,
+						Email: nu.Email,
+						Flow:  nu.Flow,
+						Up:    t.Up,
+						Down:  t.Down,
+					}
+					if nodeData.protocol == "shadowsocks" {
+						ib.Settings.Users = append(ib.Settings.Users, ci)
+					} else {
+						ib.Settings.Clients = append(ib.Settings.Clients, ci)
+					}
+					break
+				}
+			}
+		}
+	}
+
+	// 也把不在 stats 中的数据库用户加上（刚添加，尚无流量）
+	for uuid, nu := range uuidToNodeUser {
+		if seenUUIDs[uuid] {
+			continue
+		}
+		nodeData := tagToNodeInfo[getNodeTag(nu.NodeID, nodes)]
+		if nodeData.id == 0 {
+			continue
+		}
+		for _, ib := range result.NodeInbounds {
+			if ib.Tag == getNodeTag(nu.NodeID, nodes) {
+				if ib.Settings == nil {
+					ib.Settings = &InboundSettings{}
+				}
+				ci := ClientInfo{
+					ID:    uuid,
+					Email: nu.Email,
+					Flow:  nu.Flow,
+				}
+				if nodeData.protocol == "shadowsocks" {
+					ib.Settings.Users = append(ib.Settings.Users, ci)
+				} else {
+					ib.Settings.Clients = append(ib.Settings.Clients, ci)
+				}
+				break
+			}
+		}
+	}
+
+	// 重新计算总用户数
+	totalUsers := 0
+	for _, ib := range result.NodeInbounds {
+		if ib.Settings != nil {
+			totalUsers += len(ib.Settings.Clients)
+			totalUsers += len(ib.Settings.Users)
+		}
+	}
+
+	// 构建入站 tag 列表
+	inboundTags := make([]string, len(result.Inbounds))
+	for j, ib := range result.Inbounds {
+		inboundTags[j] = ib.Tag
+	}
+
 	c.JSON(200, gin.H{
-		"message":  fmt.Sprintf("Xray API connection successful, found %d inbound(s)", len(inbounds)),
-		"inbounds": inbounds,
-		"server":   server,
+		"success":      true,
+		"message":      fmt.Sprintf("Xray API connection successful, found %d inbound(s) and %d node(s)", len(result.Inbounds), len(result.NodeInbounds)),
+		"latencyMs":    result.LatencyMs,
+		"timestamp":    result.Timestamp,
+		"totalUsers":   totalUsers,
+		"inbounds":     result.Inbounds,
+		"nodeInbounds": result.NodeInbounds,
+		"inbound_tags": inboundTags,
+		"users":        result.Users,
+		"server":       server,
 	})
+}
+
+// getNodeTag 获取节点的入站 tag（与 xray_api_service.go 中的逻辑一致）
+func getNodeTag(nodeID uint, nodes []models.Node) string {
+	for _, n := range nodes {
+		if n.ID == nodeID {
+			if n.Name != "" {
+				return n.Name
+			}
+			return fmt.Sprintf("node-%d", n.ID)
+		}
+	}
+	return ""
 }

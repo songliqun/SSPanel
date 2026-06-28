@@ -33,8 +33,12 @@
           </template>
         </el-table-column>
         <el-table-column prop="expiresAt" label="到期时间" width="180" />
-        <el-table-column label="操作" width="200">
+        <el-table-column label="操作" width="280">
           <template #default="{ row }">
+            <el-button size="small" @click="copySubscriptionUrl(row)">
+              <el-icon><CopyDocument /></el-icon>
+              订阅地址
+            </el-button>
             <el-button size="small" @click="showEditDialog(row)">编辑</el-button>
             <el-button size="small" type="danger" @click="deleteUser(row)">删除</el-button>
           </template>
@@ -42,7 +46,7 @@
       </el-table>
     </el-card>
 
-    <el-dialog v-model="dialogVisible" :title="isEdit ? '编辑用户' : '添加用户'" width="500px">
+    <el-dialog v-model="dialogVisible" :title="isEdit ? '编辑用户' : '添加用户'" width="600px">
       <el-form ref="formRef" :model="form" :rules="rules" label-width="100px">
         <el-form-item label="用户名" prop="username" v-if="!isEdit">
           <el-input v-model="form.username" />
@@ -74,6 +78,21 @@
         <el-form-item label="流量限制(GB)">
           <el-input-number v-model="form.trafficLimit" :min="0" :step="1024" />
         </el-form-item>
+        <el-form-item label="可访问节点" v-if="isEdit">
+          <el-checkbox-group v-model="selectedNodeIds">
+            <el-checkbox
+              v-for="node in nodeList"
+              :key="node.id"
+              :label="node.id"
+              style="margin-right: 12px; margin-bottom: 6px; display: inline-block;"
+            >
+              {{ node.name }} ({{ node.protocol.toUpperCase() }})
+            </el-checkbox>
+          </el-checkbox-group>
+          <div v-if="nodeList.length === 0" style="color: #999; font-size: 13px;">
+            暂无可用节点
+          </div>
+        </el-form-item>
       </el-form>
       <template #footer>
         <el-button @click="dialogVisible = false">取消</el-button>
@@ -85,15 +104,18 @@
 
 <script setup lang="ts">
 import { ref, reactive, onMounted } from 'vue'
-import { userAPI } from '@/api'
+import { userAPI, nodeAPI } from '@/api'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { CopyDocument } from '@element-plus/icons-vue'
 import type { FormInstance, FormRules } from 'element-plus'
 
 const users = ref<any[]>([])
+const nodeList = ref<any[]>([])
 const dialogVisible = ref(false)
 const isEdit = ref(false)
 const editingId = ref(0)
 const submitting = ref(false)
+const selectedNodeIds = ref<number[]>([])
 
 const form = reactive({
   username: '',
@@ -116,13 +138,33 @@ const rules = reactive<FormRules>({
 
 const formRef = ref<FormInstance>()
 
-onMounted(loadUsers)
+onMounted(async () => {
+  await Promise.all([loadUsers(), loadNodes()])
+})
 
 async function loadUsers() {
   try {
     users.value = await userAPI.list()
   } catch (error) {
     console.error(error)
+  }
+}
+
+async function loadNodes() {
+  try {
+    nodeList.value = await nodeAPI.list()
+  } catch (error) {
+    console.error(error)
+  }
+}
+
+async function loadUserNodes(userId: number) {
+  try {
+    const nodeUsers = await userAPI.userNodes(userId)
+    selectedNodeIds.value = nodeUsers.map((nu: any) => nu.nodeId)
+  } catch (error) {
+    console.error(error)
+    selectedNodeIds.value = []
   }
 }
 
@@ -137,12 +179,15 @@ function showAddDialog() {
     expiresAt: '',
     trafficLimit: 0,
   })
+  selectedNodeIds.value = []
   dialogVisible.value = true
 }
 
-function showEditDialog(row: any) {
+async function showEditDialog(row: any) {
   isEdit.value = true
   editingId.value = row.id
+  // 后端存储的是字节，表单显示的是GB，需要转换
+  const trafficLimitGB = row.trafficLimit > 0 ? row.trafficLimit / Math.pow(1024, 3) : 0
   Object.assign(form, {
     username: row.username,
     password: '',
@@ -150,9 +195,12 @@ function showEditDialog(row: any) {
     role: row.role,
     isActive: row.isActive,
     expiresAt: row.expiresAt ? row.expiresAt.split('T')[0] : '',
-    trafficLimit: row.trafficLimit,
+    trafficLimit: trafficLimitGB,
   })
+  selectedNodeIds.value = []
   dialogVisible.value = true
+  // 打开对话框后加载该用户的节点分配
+  await loadUserNodes(row.id)
 }
 
 async function submitForm() {
@@ -161,12 +209,18 @@ async function submitForm() {
     if (valid) {
       submitting.value = true
       try {
-        const data = { ...form }
+        const data = {
+          ...form,
+          // 表单输入的是GB，后端存储的是字节，需要转换
+          trafficLimit: form.trafficLimit > 0 ? Math.round(form.trafficLimit * Math.pow(1024, 3)) : 0,
+        }
         if (!isEdit.value) {
           await userAPI.create(data)
           ElMessage.success('用户添加成功')
         } else {
           await userAPI.update(editingId.value, data)
+          // 同时保存节点分配
+          await userAPI.batchSetNodes(editingId.value, { nodeIds: selectedNodeIds.value })
           ElMessage.success('用户更新成功')
         }
         dialogVisible.value = false
@@ -196,6 +250,27 @@ async function deleteUser(row: any) {
     await userAPI.delete(row.id)
     ElMessage.success('用户删除成功')
     loadUsers()
+  } catch (error) {
+    console.error(error)
+  }
+}
+
+async function copySubscriptionUrl(row: any) {
+  try {
+    const res: any = await userAPI.subscriptionUrl(row.id)
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(res.url)
+      ElMessage.success('订阅地址已复制到剪贴板')
+    } else {
+      // 降级方案
+      const ta = document.createElement('textarea')
+      ta.value = res.url
+      document.body.appendChild(ta)
+      ta.select()
+      document.execCommand('copy')
+      document.body.removeChild(ta)
+      ElMessage.success('订阅地址已复制到剪贴板')
+    }
   } catch (error) {
     console.error(error)
   }

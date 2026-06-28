@@ -18,12 +18,15 @@ export const useUserStore = defineStore('user', () => {
 
   function setUserInfo(info: UserInfo) {
     userInfo.value = info
+    // 持久化到 localStorage，方便路由守卫和布局组件读取角色
+    localStorage.setItem('user_info', JSON.stringify(info))
   }
 
   function logout() {
     token.value = ''
     userInfo.value = null
     localStorage.removeItem('token')
+    localStorage.removeItem('user_info')
   }
 
   return {
