@@ -114,6 +114,7 @@ func (s *XrayAPIService) TestServiceConnection(c *gin.Context) {
 		Host:    server.Host,
 		Port:    server.XrayAPIPort,
 		Timeout: 30,
+		APIKey:  server.XrayAPIKey,
 	}
 
 	client, err := NewXrayAPIClient(apiConfig)
@@ -141,6 +142,7 @@ func (s *XrayAPIService) TestServiceConnection(c *gin.Context) {
 
 	// 从 DB 加载节点数据，补充 sniffing 等 protobuf 不包含的信息
 	enrichInboundsWithNodeData(db, server.ID, result.Inbounds)
+	enrichInboundsWithNodeData(db, server.ID, result.NodeInbounds)
 
 	// 构建入站 tag 列表
 	inboundTags := make([]string, len(result.Inbounds))
@@ -218,6 +220,7 @@ func (s *XrayAPIService) SyncServiceToXray(c *gin.Context) {
 		Host:    server.Host,
 		Port:    server.XrayAPIPort,
 		Timeout: 30,
+		APIKey:  server.XrayAPIKey,
 	}
 
 	client, err := NewXrayAPIClient(apiConfig)
@@ -269,17 +272,26 @@ func (s *XrayAPIService) syncAllNodesToXray(client *XrayAPIClient, db *gorm.DB, 
 		existingTagSet[tag] = true
 	}
 
+	// 获取入站详细信息，用于精确获取每个入站的实际用户列表
+	inboundDetails, _ := client.ListInboundsDetail()
+	// tag -> 该入站中的用户 email 集合
+	inboundUserMap := make(map[string]map[string]bool)
+	for _, ib := range inboundDetails {
+		users := make(map[string]bool)
+		if ib.Settings != nil {
+			for _, c := range ib.Settings.Clients {
+				users[c.Email] = true
+			}
+			for _, c := range ib.Settings.Users {
+				users[c.Email] = true
+			}
+		}
+		inboundUserMap[ib.Tag] = users
+	}
+
 	// 构建 DB 中启用节点的 tag 集合
 	dbTagSet := make(map[string]bool)
 	dbTagsToNodes := make(map[string]models.Node)
-
-	// 获取 Xray 上已有用户
-	var existingTraffic []*UserTraffic
-	existingTraffic, _ = client.GetAllUserTraffic(false)
-	existingUserSet := make(map[string]bool)
-	for _, t := range existingTraffic {
-		existingUserSet[t.Email] = true
-	}
 
 	for _, node := range nodes {
 		inboundTag := nodeToInboundTag(node)
@@ -294,53 +306,71 @@ func (s *XrayAPIService) syncAllNodesToXray(client *XrayAPIClient, db *gorm.DB, 
 				continue
 			}
 			existingTagSet[inboundTag] = true
+			inboundUserMap[inboundTag] = make(map[string]bool)
 			log.Printf("[Sync] Created inbound %s for node %s", inboundTag, node.Name)
 		}
 
-		// 同步用户
+		// 同步用户 — 使用当前入站的实际用户列表进行比对
 		var enabledUsers []models.NodeUser
-		db.Where("node_id = ? AND enable = ?", node.ID, true).Find(&enabledUsers)
+		db.Where("node_id = ? AND enable = ?", node.ID, true).Preload("User").Find(&enabledUsers)
+
+		// 构建 userID -> userUUID 映射（从 User 表获取 UUID）
+		userUUIDMap := make(map[uint]string)
+		for _, u := range enabledUsers {
+			if u.User.UUID != "" {
+				userUUIDMap[u.UserID] = u.User.UUID
+			}
+		}
 
 		dbUUIDSet := make(map[string]bool)
 		for _, u := range enabledUsers {
-			dbUUIDSet[u.UUID] = true
+			if uuid, ok := userUUIDMap[u.UserID]; ok {
+				dbUUIDSet[uuid] = true
+			}
 		}
+
+		xrayUsers := inboundUserMap[inboundTag]
 
 		// 添加新用户
 		for _, u := range enabledUsers {
-			if !existingUserSet[u.UUID] {
+			userUUID, ok := userUUIDMap[u.UserID]
+			if !ok {
+				continue // 用户 UUID 为空，跳过
+			}
+			if !xrayUsers[userUUID] {
 				// 优先使用 NodeUser.Flow，若为空则回退到 Node.Flow
 				userFlow := u.Flow
 				if userFlow == "" {
 					userFlow = node.Flow
 				}
 				info := NodeUserInfo{
-					Email:     u.UUID,
+					Email:     userUUID,
 					Flow:      userFlow,
 					Protocol:  node.Protocol,
 					UserLevel: node.UserLevel,
 				}
 				if err := client.AlterInboundAddUser(inboundTag, info); err != nil {
-					log.Printf("[Sync] Failed to add user %s (%s) to %s: %v", u.Email, u.UUID, inboundTag, err)
+					log.Printf("[Sync] Failed to add user %s (%s) to %s: %v", u.Email, userUUID, inboundTag, err)
 				} else {
 					totalAdded++
-					existingUserSet[u.UUID] = true
+					xrayUsers[userUUID] = true
 				}
 			}
 		}
 
-		// 删除多余用户
-		for uuid := range existingUserSet {
+		// 删除多余用户（仅从当前入站移除）
+		for uuid := range xrayUsers {
 			if !dbUUIDSet[uuid] {
 				if err := client.AlterInboundRemoveUser(inboundTag, uuid); err != nil {
 					log.Printf("[Sync] Failed to remove user %s from %s: %v", uuid, inboundTag, err)
 				} else {
 					totalRemoved++
-					delete(existingUserSet, uuid)
+					delete(xrayUsers, uuid)
 				}
 			}
 		}
 
+		inboundUserMap[inboundTag] = xrayUsers
 		log.Printf("[Sync] Node %s (tag=%s): inbound OK, +%d users this node", node.Name, inboundTag, len(enabledUsers))
 	}
 
@@ -543,35 +573,54 @@ func (s *XrayAPIService) syncNodeUsers(client *XrayAPIClient, node models.Node) 
 	inboundTag := nodeToInboundTag(node)
 
 	var enabledUsers []models.NodeUser
-	database.GetDB().Where("node_id = ? AND enable = ?", node.ID, true).Find(&enabledUsers)
+	database.GetDB().Where("node_id = ? AND enable = ?", node.ID, true).Preload("User").Find(&enabledUsers)
 
 	if len(enabledUsers) == 0 {
 		return
 	}
 
-	// 获取现有用户
-	existingTraffic, _ := client.GetAllUserTraffic(false)
+	// 构建 userID -> userUUID 映射（从 User 表获取 UUID）
+	userUUIDMap := make(map[uint]string)
+	for _, u := range enabledUsers {
+		if u.User.UUID != "" {
+			userUUIDMap[u.UserID] = u.User.UUID
+		}
+	}
+
+	// 从入站详情中获取当前入站的实际用户列表（而非依赖流量统计）
+	details, _ := client.ListInboundsDetail()
 	existingSet := make(map[string]bool)
-	for _, t := range existingTraffic {
-		existingSet[t.Email] = true
+	for _, ib := range details {
+		if ib.Tag == inboundTag && ib.Settings != nil {
+			for _, c := range ib.Settings.Clients {
+				existingSet[c.Email] = true
+			}
+			for _, c := range ib.Settings.Users {
+				existingSet[c.Email] = true
+			}
+		}
 	}
 
 	added := 0
 	for _, u := range enabledUsers {
-		if !existingSet[u.UUID] {
+		userUUID, ok := userUUIDMap[u.UserID]
+		if !ok {
+			continue // 用户 UUID 为空，跳过
+		}
+		if !existingSet[userUUID] {
 			// 优先使用 NodeUser.Flow，若为空则回退到 Node.Flow
 			userFlow := u.Flow
 			if userFlow == "" {
 				userFlow = node.Flow
 			}
 			info := NodeUserInfo{
-				Email:     u.UUID,
+				Email:     userUUID,
 				Flow:      userFlow,
 				Protocol:  node.Protocol,
 				UserLevel: node.UserLevel,
 			}
 			if err := client.AlterInboundAddUser(inboundTag, info); err != nil {
-				log.Printf("[SyncUsers] Failed to add %s (%s) to %s: %v", u.Email, u.UUID, inboundTag, err)
+				log.Printf("[SyncUsers] Failed to add %s (%s) to %s: %v", u.Email, userUUID, inboundTag, err)
 			} else {
 				added++
 			}
@@ -624,6 +673,7 @@ func (s *XrayAPIService) getXrayClient(db *gorm.DB, serverID uint) (*XrayAPIClie
 		Host:    server.Host,
 		Port:    server.XrayAPIPort,
 		Timeout: 30,
+		APIKey:  server.XrayAPIKey,
 	}
 	client, err := NewXrayAPIClient(apiConfig)
 	if err != nil {
@@ -657,6 +707,7 @@ func (s *XrayAPIService) GetServiceTraffic(c *gin.Context) {
 		Host:    server.Host,
 		Port:    server.XrayAPIPort,
 		Timeout: 30,
+		APIKey:  server.XrayAPIKey,
 	}
 
 	client, err := NewXrayAPIClient(apiConfig)
@@ -718,6 +769,7 @@ func (s *XrayAPIService) ResetServiceTraffic(c *gin.Context) {
 		Host:    server.Host,
 		Port:    server.XrayAPIPort,
 		Timeout: 30,
+		APIKey:  server.XrayAPIKey,
 	}
 
 	client, err := NewXrayAPIClient(apiConfig)
@@ -727,37 +779,25 @@ func (s *XrayAPIService) ResetServiceTraffic(c *gin.Context) {
 	}
 	defer client.Close()
 
-	if email != "" {
-		// 重置单个用户流量
-		if err := client.ResetUserTraffic(email); err != nil {
-			c.JSON(500, gin.H{"error": fmt.Sprintf("Failed to reset traffic for %s: %v", email, err)})
-			return
-		}
+	// Xray Stats API 不支持按单个用户重置统计，统一重置所有统计以保持数据一致
+	if err := client.ResetAllTraffic(); err != nil {
+		c.JSON(500, gin.H{"error": fmt.Sprintf("Failed to reset traffic: %v", err)})
+		return
+	}
 
-		// 更新数据库中的流量记录
-		db.Model(&models.NodeUser{}).Where("email = ?", email).Updates(map[string]interface{}{
+	var nodes []models.Node
+	db.Where("server_id = ?", id).Find(&nodes)
+
+	for _, node := range nodes {
+		db.Model(&models.NodeUser{}).Where("node_id = ?", node.ID).Updates(map[string]interface{}{
 			"dl": 0,
 			"ul": 0,
 		})
+	}
 
-		c.JSON(200, gin.H{"message": fmt.Sprintf("Traffic reset for user: %s", email)})
+	if email != "" {
+		c.JSON(200, gin.H{"message": fmt.Sprintf("Traffic reset for user: %s (Xray 不支持按用户重置，已重置所有用户流量)", email)})
 	} else {
-		// 重置所有用户流量
-		if err := client.ResetAllTraffic(); err != nil {
-			c.JSON(500, gin.H{"error": fmt.Sprintf("Failed to reset all traffic: %v", err)})
-			return
-		}
-
-		var nodes []models.Node
-		db.Where("server_id = ?", id).Find(&nodes)
-
-		for _, node := range nodes {
-			db.Model(&models.NodeUser{}).Where("node_id = ?", node.ID).Updates(map[string]interface{}{
-				"dl": 0,
-				"ul": 0,
-			})
-		}
-
 		c.JSON(200, gin.H{"message": "All traffic reset successfully"})
 	}
 }

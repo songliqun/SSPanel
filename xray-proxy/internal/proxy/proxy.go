@@ -1,0 +1,530 @@
+package proxy
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"xray-proxy/internal/xray"
+)
+
+// ============================================================
+// 认证
+// ============================================================
+
+type Authenticator interface {
+	Authenticate(key string) error
+}
+
+type SimpleAuth struct {
+	apiKey string
+}
+
+func NewSimpleAuth(apiKey string) *SimpleAuth {
+	return &SimpleAuth{apiKey: apiKey}
+}
+
+func (a *SimpleAuth) Authenticate(key string) error {
+	if key != a.apiKey {
+		return fmt.Errorf("invalid api key")
+	}
+	return nil
+}
+
+// ============================================================
+// 代理服务器（gRPC 中转 + HTTP 管理，统一端口）
+// ============================================================
+
+type Server struct {
+	mu             sync.Mutex
+	listenAddr     string
+	listener       net.Listener
+	upstreamAddr   string
+	auth           Authenticator
+	apiKey         string
+	isRunning      bool
+	connCount      int
+	connMu         sync.Mutex
+	maxConnections int
+	xrayMgr        *xray.Manager
+	startTime      time.Time
+}
+
+type ServerConfig struct {
+	ListenAddr     string
+	UpstreamAddr   string
+	APIKey         string
+	MaxConnections int
+	XrayMgr        *xray.Manager
+}
+
+func New(cfg ServerConfig) *Server {
+	return &Server{
+		listenAddr:     cfg.ListenAddr,
+		upstreamAddr:   cfg.UpstreamAddr,
+		auth:           NewSimpleAuth(cfg.APIKey),
+		apiKey:         cfg.APIKey,
+		maxConnections: cfg.MaxConnections,
+		xrayMgr:        cfg.XrayMgr,
+		startTime:      time.Now(),
+	}
+}
+
+func (s *Server) Start() error {
+	l, err := net.Listen("tcp", s.listenAddr)
+	if err != nil {
+		return fmt.Errorf("启动代理监听失败: %w", err)
+	}
+	s.listener = l
+	s.isRunning = true
+	if s.maxConnections == 0 {
+		s.maxConnections = 100
+	}
+	log.Printf("[Info] 代理已启动，监听 %s，上游 %s", s.listenAddr, s.upstreamAddr)
+	go s.acceptLoop()
+	return nil
+}
+
+func (s *Server) Stop() error {
+	if !s.isRunning {
+		return nil
+	}
+	s.isRunning = false
+	if s.listener != nil {
+		return s.listener.Close()
+	}
+	return nil
+}
+
+func (s *Server) IsRunning() bool           { return s.isRunning }
+func (s *Server) ActiveConnections() int    { s.connMu.Lock(); defer s.connMu.Unlock(); return s.connCount }
+func (s *Server) ListenAddr() string        { return s.listenAddr }
+func (s *Server) Uptime() time.Duration     { return time.Since(s.startTime) }
+
+// ============================================================
+// 连接分派：HTTP 管理 vs gRPC 代理
+// ============================================================
+
+func (s *Server) acceptLoop() {
+	for s.isRunning {
+		conn, err := s.listener.Accept()
+		if err != nil {
+			if !s.isRunning {
+				break
+			}
+			log.Printf("[Error] 接受连接失败: %v", err)
+			continue
+		}
+		s.connMu.Lock()
+		s.connCount++
+		n := s.connCount
+		s.connMu.Unlock()
+		if n > s.maxConnections {
+			log.Printf("[Warn] 连接数 %d 超限 %d，拒绝 %s", n, s.maxConnections, conn.RemoteAddr())
+			conn.Close()
+			s.decConn()
+			continue
+		}
+		go s.authAndDispatch(conn)
+	}
+	log.Println("[Info] 代理已停止")
+}
+
+// authAndDispatch 先做认证（解决客户端-服务端等待死锁），再分发到 gRPC 中继
+//
+// 认证流程改为：客户端主动发送 "OK <key>\x00"，服务端直接读取验证，
+// 不再发送挑战。这消除了 dispatch Peek 超时与客户端等待挑战之间的死锁。
+func (s *Server) authAndDispatch(raw net.Conn) {
+	defer func() {
+		raw.Close()
+		s.decConn()
+	}()
+
+	reader := bufio.NewReaderSize(raw, 4096)
+
+	// 3 秒内读取认证响应
+	_ = raw.SetReadDeadline(time.Now().Add(3 * time.Second))
+	response, err := reader.ReadBytes(0)
+	raw.SetReadDeadline(time.Time{})
+
+	if err != nil {
+		log.Printf("[Warn] 读取认证响应失败 %s: %v", raw.RemoteAddr(), err)
+		return
+	}
+
+	response = bytes.TrimSpace(response)
+	response = bytes.TrimRight(response, string(byte(0)))
+	parts := bytes.SplitN(response, []byte(" "), 2)
+	if len(parts) < 2 || !bytes.Equal(parts[0], []byte("OK")) {
+		log.Printf("[Warn] 认证响应格式错误 %s: %s", raw.RemoteAddr(), response)
+		return
+	}
+	if err := s.auth.Authenticate(string(parts[1])); err != nil {
+		log.Printf("[Warn] 认证失败 %s: %v", raw.RemoteAddr(), err)
+		return
+	}
+
+	log.Printf("[Info] gRPC 连接已认证: %s", raw.RemoteAddr())
+
+	// 使用 bufioReaderConn 包装，确保 ReadBytes 预读的 gRPC 数据不会丢失
+	wrapped := &bufioReaderConn{Conn: raw, Reader: reader}
+	s.relay(wrapped)
+}
+
+// dispatch 保留旧接口以兼容测试代码（仅内部 HTTP 管理请求使用）
+func (s *Server) dispatch(raw net.Conn) {
+	defer func() {
+		raw.Close()
+		s.decConn()
+	}()
+
+	br := bufio.NewReaderSize(raw, 4096)
+
+	// 超时 peek 判断协议
+	raw.SetReadDeadline(time.Now().Add(2 * time.Second))
+	peek, err := br.Peek(4)
+	raw.SetReadDeadline(time.Time{})
+
+	if err != nil {
+		return // 超时或断开
+	}
+
+	if len(peek) >= 4 && isHTTPMethod(peek) {
+		s.handleHTTP(raw, br)
+		return
+	}
+
+	// gRPC 代理 — 使用 bufioReaderConn 包装，确保 Peek 预读的字节不会丢失
+	log.Printf("[Info] gRPC 连接: %s", raw.RemoteAddr())
+	wrapped := &bufioReaderConn{Conn: raw, Reader: br}
+	s.handleGRPC(wrapped)
+}
+
+// bufioReaderConn 包装 net.Conn + bufio.Reader，使 Read 优先从 Reader 读取
+// 这解决了 dispatch 中 Peek 预读数据丢失的问题
+type bufioReaderConn struct {
+	net.Conn
+	Reader *bufio.Reader
+}
+
+func (c *bufioReaderConn) Read(p []byte) (int, error) {
+	return c.Reader.Read(p)
+}
+
+func isHTTPMethod(p []byte) bool {
+	s := strings.ToUpper(string(p))
+	return s == "GET " || s == "POST " || s == "PUT " || s == "HEAD "
+}
+
+// ============================================================
+// HTTP 管理处理（手动解析，不依赖 http.Server）
+// ============================================================
+
+func (s *Server) handleHTTP(conn net.Conn, br *bufio.Reader) {
+	// 解析请求行
+	reqLine, err := readLine(br)
+	if err != nil {
+		return
+	}
+
+	parts := strings.SplitN(reqLine, " ", 3)
+	if len(parts) != 3 {
+		httpWriteError(conn, 400, "bad request")
+		return
+	}
+
+	method := parts[0]
+	pathStr := parts[1]
+
+	// 解析 headers
+	headers := make(map[string]string)
+	for {
+		line, err := readLine(br)
+		if err != nil || line == "" {
+			break
+		}
+		kv := strings.SplitN(line, ":", 2)
+		if len(kv) == 2 {
+			headers[strings.ToLower(kv[0])] = strings.TrimSpace(kv[1])
+		}
+	}
+
+	// 解析 URL
+	u, _ := url.Parse(pathStr)
+	path := u.Path
+	query := u.Query()
+
+	// 路由匹配
+	handler := s.matchRoute(method, path)
+	if handler == nil {
+		httpWriteJSON(conn, 404, map[string]string{"error": "not found"})
+		return
+	}
+
+	// 执行 handler
+	handler(conn, headers, query, method)
+}
+
+func (s *Server) matchRoute(method, path string) func(conn net.Conn, headers map[string]string, query url.Values, method string) {
+	routes := []routeEntry{
+		{"GET", "/health", s.httpHealth},
+		{"GET", "/status", s.httpStatus},
+		{"POST", "/xray/restart", s.httpXrayRestart},
+		{"POST", "/xray/stop", s.httpXrayStop},
+		{"POST", "/xray/start", s.httpXrayStart},
+		{"GET", "/proxy/status", s.httpProxyStatus},
+	}
+	for _, r := range routes {
+		if r.method == method && r.path == path {
+			return r.handler
+		}
+	}
+	return nil
+}
+
+type routeEntry struct {
+	method  string
+	path    string
+	handler func(conn net.Conn, headers map[string]string, query url.Values, method string)
+}
+
+func (s *Server) checkAuth(headers map[string]string, query url.Values) bool {
+	key := headers["x-api-key"]
+	if key == "" {
+		key = query.Get("api_key")
+	}
+	return key == s.apiKey
+}
+
+func (s *Server) httpHealth(conn net.Conn, _ map[string]string, _ url.Values, _ string) {
+	httpWriteJSON(conn, 200, map[string]interface{}{"status": "ok", "version": "1.0.0"})
+}
+
+func (s *Server) httpStatus(conn net.Conn, _ map[string]string, _ url.Values, _ string) {
+	httpWriteJSON(conn, 200, map[string]interface{}{
+		"xray": map[string]interface{}{
+			"running":  s.xrayMgr.IsRunning(),
+			"api_port": s.xrayMgr.APIPort(),
+		},
+		"proxy": map[string]interface{}{
+			"running":            s.isRunning,
+			"active_connections": s.ActiveConnections(),
+			"uptime":            s.Uptime().String(),
+		},
+		"version": "1.0.0",
+	})
+}
+
+func (s *Server) httpXrayRestart(conn net.Conn, h map[string]string, q url.Values, _ string) {
+	if !s.checkAuth(h, q) {
+		httpWriteError(conn, 401, "unauthorized")
+		return
+	}
+	if err := s.xrayMgr.Restart(); err != nil {
+		httpWriteJSON(conn, 500, map[string]string{"error": err.Error()})
+		return
+	}
+	httpWriteJSON(conn, 200, map[string]string{"message": "xray 重启信号已发送"})
+}
+
+func (s *Server) httpXrayStop(conn net.Conn, h map[string]string, q url.Values, _ string) {
+	if !s.checkAuth(h, q) {
+		httpWriteError(conn, 401, "unauthorized")
+		return
+	}
+	if err := s.xrayMgr.Stop(); err != nil {
+		httpWriteJSON(conn, 500, map[string]string{"error": err.Error()})
+		return
+	}
+	httpWriteJSON(conn, 200, map[string]string{"message": "xray 已停止"})
+}
+
+func (s *Server) httpXrayStart(conn net.Conn, h map[string]string, q url.Values, _ string) {
+	if !s.checkAuth(h, q) {
+		httpWriteError(conn, 401, "unauthorized")
+		return
+	}
+	if err := s.xrayMgr.Start(); err != nil {
+		httpWriteJSON(conn, 500, map[string]string{"error": err.Error()})
+		return
+	}
+	httpWriteJSON(conn, 200, map[string]string{"message": "xray 已启动"})
+}
+
+func (s *Server) httpProxyStatus(conn net.Conn, _ map[string]string, _ url.Values, _ string) {
+	httpWriteJSON(conn, 200, map[string]interface{}{
+		"running":            s.isRunning,
+		"active_connections": s.ActiveConnections(),
+	})
+}
+
+// httpWriteJSON 写入 JSON HTTP 响应
+func httpWriteJSON(conn net.Conn, code int, data interface{}) {
+	body, _ := json.Marshal(data)
+	statusText := httpStatusText(code)
+	resp := fmt.Sprintf("HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+		code, statusText, len(body), string(body))
+	conn.Write([]byte(resp))
+}
+
+// httpWriteError 写入错误 HTTP 响应
+func httpWriteError(conn net.Conn, code int, msg string) {
+	body := fmt.Sprintf(`{"error":%q}`, msg)
+	statusText := httpStatusText(code)
+	resp := fmt.Sprintf("HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+		code, statusText, len(body), body)
+	conn.Write([]byte(resp))
+}
+
+func httpStatusText(code int) string {
+	texts := map[int]string{
+		200: "OK", 400: "Bad Request", 401: "Unauthorized",
+		404: "Not Found", 405: "Method Not Allowed", 500: "Internal Server Error",
+	}
+	if t, ok := texts[code]; ok {
+		return t
+	}
+	return strconv.Itoa(code)
+}
+
+func readLine(br *bufio.Reader) (string, error) {
+	line, err := br.ReadString('\n')
+	if err != nil {
+		return strings.TrimRight(line, "\r\n"), err
+	}
+	return strings.TrimRight(line, "\r\n"), nil
+}
+
+// ============================================================
+// gRPC 代理
+// ============================================================
+
+func (s *Server) handleGRPC(conn net.Conn) {
+	ra := conn.RemoteAddr().String()
+	if err := s.authHandshake(conn); err != nil {
+		log.Printf("[Warn] gRPC 认证失败 %s: %v", ra, err)
+		return
+	}
+	log.Printf("[Info] gRPC 连接已认证: %s", ra)
+	s.relay(conn)
+}
+
+func (s *Server) authHandshake(conn net.Conn) error {
+	challenge := []byte("XRAY_AUTH\x00")
+	if _, err := conn.Write(challenge); err != nil {
+		return fmt.Errorf("发送认证挑战失败: %w", err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	defer conn.SetReadDeadline(time.Time{})
+
+	// 复用 dispatch 阶段预读的 bufio.Reader（通过 bufioReaderConn 传入），避免新建 Reader 导致数据丢失
+	var reader *bufio.Reader
+	if brConn, ok := conn.(*bufioReaderConn); ok && brConn.Reader != nil {
+		reader = brConn.Reader
+	} else {
+		reader = bufio.NewReaderSize(conn, 4096)
+	}
+
+	response, err := reader.ReadBytes(0)
+	if err != nil {
+		return fmt.Errorf("读取认证响应失败: %w", err)
+	}
+	response = bytes.TrimSpace(response)
+	response = bytes.TrimRight(response, string(byte(0)))
+	parts := bytes.SplitN(response, []byte(" "), 2)
+	if len(parts) < 2 || !bytes.Equal(parts[0], []byte("OK")) {
+		return fmt.Errorf("无效的认证响应格式: %s", response)
+	}
+	if err := s.auth.Authenticate(string(parts[1])); err != nil {
+		return fmt.Errorf("认证失败: %w", err)
+	}
+	return nil
+}
+
+func (s *Server) relay(clientConn net.Conn) {
+	upstream, err := net.DialTimeout("tcp", s.upstreamAddr, 10*time.Second)
+	if err != nil {
+		log.Printf("[Error] 连接上游 %s 失败: %v", s.upstreamAddr, err)
+		return
+	}
+	defer upstream.Close()
+	log.Printf("[Info] 中转已建立: %s ↔ %s", clientConn.RemoteAddr(), s.upstreamAddr)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); io.Copy(upstream, clientConn) }()
+	go func() { defer wg.Done(); io.Copy(clientConn, upstream) }()
+	wg.Wait()
+}
+
+func (s *Server) decConn() {
+	s.connMu.Lock()
+	s.connCount--
+	s.connMu.Unlock()
+}
+
+// ============================================================
+// 客户端辅助
+// ============================================================
+
+func NewAuthDialFunc(apiKey string) func(ctx context.Context, addr string) (net.Conn, error) {
+	return func(ctx context.Context, addr string) (net.Conn, error) {
+		deadline, _ := ctx.Deadline()
+		timeout := 10 * time.Second
+		if !deadline.IsZero() {
+			timeout = time.Until(deadline)
+			if timeout <= 0 {
+				timeout = 10 * time.Second
+			}
+		}
+		conn, err := net.DialTimeout("tcp", addr, timeout)
+		if err != nil {
+			return nil, fmt.Errorf("连接失败: %w", err)
+		}
+		if err := AuthHandshakeClient(conn, apiKey); err != nil {
+			conn.Close()
+			return nil, err
+		}
+		return conn, nil
+	}
+}
+
+func AuthHandshakeClient(conn net.Conn, apiKey string) error {
+	challenge := make([]byte, 10)
+	n, err := io.ReadFull(conn, challenge)
+	if err != nil {
+		return fmt.Errorf("读取认证挑战失败 (%d bytes): %w", n, err)
+	}
+	if !bytes.Equal(challenge, []byte("XRAY_AUTH\x00")) {
+		return fmt.Errorf("非 xray-proxy 服务端，收到: %q", challenge)
+	}
+	response := fmt.Sprintf("OK %s\x00", apiKey)
+	if _, err := conn.Write([]byte(response)); err != nil {
+		return fmt.Errorf("发送认证响应失败: %w", err)
+	}
+	return nil
+}
+
+func DialWithAuth(addr, apiKey string, timeout time.Duration) (net.Conn, error) {
+	if timeout == 0 {
+		timeout = 10 * time.Second
+	}
+	conn, err := net.DialTimeout("tcp", addr, timeout)
+	if err != nil {
+		return nil, err
+	}
+	if err := AuthHandshakeClient(conn, apiKey); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return conn, nil
+}

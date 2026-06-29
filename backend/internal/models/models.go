@@ -12,12 +12,14 @@ type User struct {
 	Username        string         `gorm:"uniqueIndex;size:50" json:"username"`
 	Password        string         `gorm:"size:100" json:"-"`
 	Email           string         `gorm:"size:100" json:"email"`
+	UUID            string         `gorm:"size:100" json:"uuid"` // Xray 用户 UUID（全局唯一，所有节点共享）
 	Role            string         `gorm:"size:20;default:user" json:"role"` // admin, user
 	IsActive        bool           `gorm:"default:true" json:"isActive"`
 	LastLoginAt     time.Time      `json:"lastLoginAt"`
 	ExpiresAt       time.Time      `json:"expiresAt"`
 	TrafficLimit    int64          `gorm:"default:0" json:"trafficLimit"` // 流量限制(字节)，0表示无限制
 	TrafficUsed     int64          `gorm:"default:0" json:"trafficUsed"`
+	EnableFreeNode  bool           `gorm:"default:false" json:"enableFreeNode"` // 是否包含免费节点
 	SubscriptionURL string         `gorm:"size:500" json:"subscriptionUrl"` // 订阅令牌
 	Nodes           []Node         `gorm:"foreignKey:OwnerID" json:"nodes,omitempty"`
 	CreatedAt       time.Time      `json:"createdAt"`
@@ -30,7 +32,7 @@ type Server struct {
 	ID            uint           `gorm:"primaryKey" json:"id"`
 	Name          string         `gorm:"size:100" json:"name"`               // 服务名称
 	Host          string         `gorm:"size:255" json:"host"`               // Xray API 地址
-	XrayAPIPort   int            `gorm:"default:10085" json:"xrayApiPort"` // Xray API 端口
+	XrayAPIPort   int            `gorm:"default:10086" json:"xrayApiPort"` // Xray API 端口 (xray-proxy)
 	XrayAPIKey    string         `gorm:"size:100" json:"xrayApiKey"`       // Xray API Key (可选)
 	IsEnabled     bool           `gorm:"default:true" json:"isEnabled"`     // 是否启用
 	IsOnline      bool           `gorm:"default:false" json:"isOnline"`     // 在线状态
@@ -124,7 +126,6 @@ type NodeUser struct {
 	NodeID    uint      `gorm:"index" json:"nodeId"`
 	UserID    uint      `gorm:"index" json:"userId"`
 	Email     string    `gorm:"size:100" json:"email"` // 用户邮箱
-	UUID      string    `gorm:"size:100" json:"uuid"` // Xray 用户 UUID
 	Sort      int       `gorm:"default:0" json:"sort"`
 	Enable    bool      `gorm:"default:true" json:"enable"`
 	Flow      string    `gorm:"size:20;default:''" json:"flow"` // xtcp, ws, etc.

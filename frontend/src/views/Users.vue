@@ -63,8 +63,20 @@
             <el-option label="用户" value="user" />
           </el-select>
         </el-form-item>
+        <el-form-item label="UUID" v-if="isEdit">
+          <div style="display: flex; align-items: center; gap: 8px; width: 100%;">
+            <el-input v-model="form.uuid" readonly style="flex: 1;" />
+            <el-button type="warning" @click="resetUuid" :loading="resettingUuid">
+              <el-icon><Refresh /></el-icon>
+              重置
+            </el-button>
+          </div>
+        </el-form-item>
         <el-form-item label="启用状态">
           <el-switch v-model="form.isActive" />
+        </el-form-item>
+        <el-form-item label="免费节点" v-if="isEdit">
+          <el-switch v-model="form.enableFreeNode" />
         </el-form-item>
         <el-form-item label="到期时间">
           <el-date-picker
@@ -106,7 +118,7 @@
 import { ref, reactive, onMounted } from 'vue'
 import { userAPI, nodeAPI } from '@/api'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { CopyDocument } from '@element-plus/icons-vue'
+import { CopyDocument, Refresh } from '@element-plus/icons-vue'
 import type { FormInstance, FormRules } from 'element-plus'
 
 const users = ref<any[]>([])
@@ -116,13 +128,16 @@ const isEdit = ref(false)
 const editingId = ref(0)
 const submitting = ref(false)
 const selectedNodeIds = ref<number[]>([])
+const resettingUuid = ref(false)
 
 const form = reactive({
   username: '',
   password: '',
   email: '',
+  uuid: '',
   role: 'user',
   isActive: true,
+  enableFreeNode: false,
   expiresAt: '',
   trafficLimit: 0,
 })
@@ -174,8 +189,10 @@ function showAddDialog() {
     username: '',
     password: '',
     email: '',
+    uuid: '',
     role: 'user',
     isActive: true,
+    enableFreeNode: false,
     expiresAt: '',
     trafficLimit: 0,
   })
@@ -192,8 +209,10 @@ async function showEditDialog(row: any) {
     username: row.username,
     password: '',
     email: row.email,
+    uuid: row.uuid || '',
     role: row.role,
     isActive: row.isActive,
+    enableFreeNode: row.enableFreeNode !== false,
     expiresAt: row.expiresAt ? row.expiresAt.split('T')[0] : '',
     trafficLimit: trafficLimitGB,
   })
@@ -232,6 +251,29 @@ async function submitForm() {
       }
     }
   })
+}
+
+async function resetUuid() {
+  try {
+    await ElMessageBox.confirm('重置 UUID 会中断正在使用该用户的连接，确定继续吗？', '提示', {
+      type: 'warning',
+    })
+  } catch {
+    return
+  }
+
+  resettingUuid.value = true
+  try {
+    form.uuid = crypto.randomUUID()
+    await userAPI.update(editingId.value, form)
+    ElMessage.success('UUID 已重置')
+    loadUsers()
+  } catch (error) {
+    console.error(error)
+    ElMessage.error('重置 UUID 失败')
+  } finally {
+    resettingUuid.value = false
+  }
 }
 
 function formatTraffic(bytes: number): string {

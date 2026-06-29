@@ -279,15 +279,15 @@
               <el-form-item label="SpiderX">
                 <el-input v-model="form.realitySpiderX" placeholder="SpiderX 路径 (如 /)" />
               </el-form-item>
-              <el-form-item label="密钥对">
-                <div style="display: flex; gap: 8px; width: 100%">
-                  <el-input v-model="form.realityPrivateKey" placeholder="Private Key (点击「随机生成」自动创建)" style="flex: 1">
-                    <template #append>
-                      <el-button @click="generateRealityKeys">随机生成</el-button>
-                    </template>
-                  </el-input>
-                  <el-input v-model="form.realityPublicKey" placeholder="Public Key (自动生成)" style="flex: 1; background-color: #f5f7fa" readonly />
-                </div>
+              <el-form-item label="Private Key">
+                <el-input v-model="form.realityPrivateKey" placeholder="Private Key (点击「随机生成」自动创建)">
+                  <template #append>
+                    <el-button @click="generateRealityKeys">随机生成</el-button>
+                  </template>
+                </el-input>
+              </el-form-item>
+              <el-form-item label="Public Key">
+                <el-input v-model="form.realityPublicKey" placeholder="Public Key" />
               </el-form-item>
             </template>
           </el-collapse-item>

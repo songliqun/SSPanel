@@ -119,6 +119,7 @@ func (s *AuthService) Register(c *gin.Context) {
 		Username: req.Username,
 		Password: string(hashedPassword),
 		Email:    req.Email,
+		UUID:     generateUUID(),
 		Role:     "user",
 		IsActive: true,
 	}

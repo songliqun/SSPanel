@@ -1,0 +1,11 @@
+# xray-proxy 配置文件
+# xray 二进制和配置文件已嵌入程序，无需再指定路径
+
+# 统一监听端口（gRPC 代理 + HTTP 管理共用）
+listen: "0.0.0.0:10086"
+
+# Xray API gRPC 端口（xray 内部使用的 API 端口）
+xray_api_port: 10085
+
+# 认证 API Key（gRPC 代理和 HTTP 管理共用）
+api_key: "xray-proxy-secret-key"

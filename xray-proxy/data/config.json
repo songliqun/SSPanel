@@ -1,0 +1,58 @@
+{
+	"log": {
+		"loglevel": "warning"
+	},
+	"api": {
+		"tag": "api",
+		"services": [
+			"HandlerService",
+			"LoggerService",
+			"StatsService"
+		]
+	},
+
+	"inbounds": [
+		{
+			"tag": "api",
+			"listen": "127.0.0.1",
+			"port": {{port}},
+			"protocol": "dokodemo-door",
+			"settings": {
+				"address": "127.0.0.1"
+			}
+		}
+	],
+
+	"stats": {},
+	"policy": {
+		"levels": {
+			"0": {
+				"statsUserUplink": true,
+				"statsUserDownlink": true
+			}
+		},
+		"system": {
+			"statsInboundUplink": true,
+			"statsInboundDownlink": true
+		}
+	},
+
+	"routing": {
+		"rules": [
+			{
+				"type": "field",
+				"inboundTag": [
+					"api"
+				],
+				"outboundTag": "api"
+			}
+		]
+	},
+	
+	"outbounds": [
+		{
+			"protocol": "freedom",
+			"tag": "direct"
+		}
+	]
+}

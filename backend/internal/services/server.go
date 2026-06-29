@@ -115,6 +115,7 @@ func (s *ServerService) TestServerConnection(c *gin.Context) {
 		Host:    server.Host,
 		Port:    server.XrayAPIPort,
 		Timeout: 30,
+		APIKey:  server.XrayAPIKey,
 	}
 
 	client, err := NewXrayAPIClient(apiConfig)
@@ -157,10 +158,14 @@ func (s *ServerService) TestServerConnection(c *gin.Context) {
 	uuidToNodeUser := make(map[string]models.NodeUser)
 	for _, n := range nodes {
 		var nus []models.NodeUser
-		db.Where("node_id = ? AND enable = ?", n.ID, true).Find(&nus)
+		db.Where("node_id = ? AND enable = ?", n.ID, true).Preload("User").Find(&nus)
 		for _, nu := range nus {
-			if nu.UUID != "" {
-				uuidToNodeUser[nu.UUID] = nu
+			userUUID := ""
+			if nu.User != nil {
+				userUUID = nu.User.UUID
+			}
+			if userUUID != "" {
+				uuidToNodeUser[userUUID] = nu
 			}
 		}
 	}

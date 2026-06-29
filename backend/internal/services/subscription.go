@@ -52,11 +52,46 @@ func (s *SubscriptionService) GetSubscriptionByToken(c *gin.Context) {
 		return
 	}
 
-	config, err := buildClashConfig(nodeUsers)
+	enableFreeNode := true
+	var user *models.User
+	if len(nodeUsers) > 0 && nodeUsers[0].User != nil {
+		enableFreeNode = nodeUsers[0].User.EnableFreeNode
+		user = nodeUsers[0].User
+	}
+	config, err := buildClashConfig(nodeUsers, enableFreeNode)
 	if err != nil {
 		c.String(500, "Failed to load subscription template: "+err.Error())
 		return
 	}
+
+	// 从 User 表获取流量信息（TrafficMonitor 后台定时从 Xray API 同步）
+	var used int64
+	var total int64
+	var expire int64
+	if user != nil {
+		used = user.TrafficUsed
+		total = user.TrafficLimit
+		if !user.ExpiresAt.IsZero() {
+			expire = user.ExpiresAt.Unix()
+		}
+	}
+
+	// 构建 Subscription-Userinfo 头：OpenClash / Clash 客户端解析订阅信息
+	// 格式: upload=X; download=Y; total=Z; expire=timestamp
+	// 注意: TrafficMonitor 只记录总用量，upload/download 各用总用量的一半作为近似
+	halfUsed := used / 2
+	userInfo := fmt.Sprintf("upload=%d; download=%d; total=%d", halfUsed, halfUsed, total)
+	if expire > 0 {
+		userInfo += fmt.Sprintf("; expire=%d", expire)
+	}
+	c.Header("Subscription-Userinfo", userInfo)
+
+	// 更新间隔（分钟），OpenClash 用于自动更新
+	c.Header("profile-update-interval", "1440")
+
+	// 下载文件名
+	c.Header("content-disposition", "attachment; filename=config.yaml")
+
 	c.Header("Content-Type", "text/yaml; charset=utf-8")
 	c.String(200, config)
 }
@@ -133,9 +168,10 @@ func buildSubscriptionURL(c *gin.Context, token string) string {
 	return fmt.Sprintf("%s://%s/sub/%s", scheme, host, token)
 }
 
-func buildClashConfig(nodeUsers []models.NodeUser) (string, error) {
+func buildClashConfig(nodeUsers []models.NodeUser, enableFreeNode bool) (string, error) {
 	var nodeInfoBuilder strings.Builder
-	var proxyNames []string
+	var plainNames []string    // 不带前置节点的普通节点名
+	var dialerNames []string   // 带前置节点的链式代理名
 
 	// 从磁盘读取模板文件
 	templateBytes, err := os.ReadFile("data/config.yaml")
@@ -163,18 +199,20 @@ func buildClashConfig(nodeUsers []models.NodeUser) (string, error) {
 		}
 		node := *nu.Node
 		proxyName, serverAddr := buildProxyName(nu, node)
-		proxyNames = append(proxyNames, proxyName)
+
+		// 基础节点名始终放入 plainNames（替换 {{node_name}}）
+		plainNames = append(plainNames, proxyName)
 
 		// 获取不带前置节点的原始配置
 		baseConfig := buildProxyConfigSingle(nu, node, proxyName, serverAddr)
 		nodeInfoBuilder.WriteString(baseConfig)
 		nodeInfoBuilder.WriteString("\n")
 
-		// 如果配置了前置节点，生成链式代理
+		// 如果配置了前置节点，生成链式代理，链式代理名放入 dialerNames（替换 {{node_dialer}}）
 		if node.ParentNodeType == "node" && node.ParentNodeId > 0 {
 			if parentName, ok := nodeNameMap[node.ParentNodeId]; ok {
 				chainedName := fmt.Sprintf("%s -> %s", proxyName, parentName)
-				proxyNames = append(proxyNames, chainedName)
+				dialerNames = append(dialerNames, chainedName)
 				chainedConfig := buildProxyConfigSingle(nu, node, chainedName, serverAddr)
 				chainedConfig = addDialerProxy(chainedConfig, parentName)
 				nodeInfoBuilder.WriteString(chainedConfig)
@@ -182,18 +220,12 @@ func buildClashConfig(nodeUsers []models.NodeUser) (string, error) {
 			}
 		} else if node.ParentNodeType == "group" && hasMiddleNodeGroup {
 			chainedName := fmt.Sprintf("%s -> ♻️ 中间节点", proxyName)
-			proxyNames = append(proxyNames, chainedName)
+			dialerNames = append(dialerNames, chainedName)
 			chainedConfig := buildProxyConfigSingle(nu, node, chainedName, serverAddr)
 			chainedConfig = addDialerProxy(chainedConfig, "♻️ 中间节点")
 			nodeInfoBuilder.WriteString(chainedConfig)
 			nodeInfoBuilder.WriteString("\n")
 		}
-	}
-
-	// 构建节点名字列表（用于 proxy-groups 中的 proxies 条目）
-	var nodeNamesBuilder strings.Builder
-	for _, name := range proxyNames {
-		nodeNamesBuilder.WriteString(fmt.Sprintf("      - %s\n", name))
 	}
 
 	config := templateContent
@@ -202,9 +234,17 @@ func buildClashConfig(nodeUsers []models.NodeUser) (string, error) {
 	nodeInfo := strings.TrimSuffix(nodeInfoBuilder.String(), "\n")
 	config = strings.ReplaceAll(config, "{{node_info}}", nodeInfo)
 
-	// 替换 {{node_name}} 为节点名字列表（去掉尾部换行）
-	nodeNames := strings.TrimSuffix(nodeNamesBuilder.String(), "\n")
-	config = strings.ReplaceAll(config, "{{node_name}}", nodeNames)
+	// 替换 {{node_name}} 为普通节点名字列表（去掉尾部换行）
+	plainNamesStr := strings.TrimSuffix(formatNodeNames(plainNames), "\n")
+	config = strings.ReplaceAll(config, "{{node_name}}", plainNamesStr)
+
+	// 替换 {{node_dialer}} 为带前置节点的链式代理名字列表
+	dialerNamesStr := formatNodeNames(dialerNames)
+	if dialerNamesStr != "" {
+		dialerNamesStr = strings.TrimSuffix(dialerNamesStr, "\n")
+	}
+	// 如果没有 dialer 节点，整行移除 {{node_dialer}} 占位符行
+	config = replacePlaceholderLine(config, "{{node_dialer}}", dialerNamesStr)
 
 	// 替换 {{free_url}}（模板中的 proxy-providers 占位符）
 	freeURL := GetFreeURL()
@@ -214,7 +254,104 @@ func buildClashConfig(nodeUsers []models.NodeUser) (string, error) {
 		config = strings.ReplaceAll(config, "{{free_url}}", "")
 	}
 
+	// 始终移除 FreeNode 标记注释
+	config = stripFreeNodeComments(config)
+
+	// 根据用户 FreeNode 开关决定是否移除免费节点相关内容
+	if !enableFreeNode {
+		config = stripFreeNodeSections(config)
+	}
+
 	return config, nil
+}
+
+// stripFreeNodeSections 从订阅配置中移除所有免费节点相关的区块
+func stripFreeNodeSections(config string) string {
+	lines := strings.Split(config, "\n")
+	var result []string
+
+	inProxyProviders := false
+	inFreeNodeGroup := false
+
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+
+		// 移除 proxy-providers 块
+		if strings.HasPrefix(trimmed, "proxy-providers:") {
+			inProxyProviders = true
+			continue
+		}
+		if inProxyProviders {
+			// 遇到顶层 key（无缩进的非空行）表示块结束
+			if trimmed != "" && !strings.HasPrefix(line, " ") && !strings.HasPrefix(line, "\t") {
+				inProxyProviders = false
+			} else {
+				continue
+			}
+		}
+
+		// 检测 ❌ 免费节点 proxy-group
+		if strings.Contains(trimmed, "- name: ❌ 免费节点") {
+			inFreeNodeGroup = true
+			continue
+		}
+		if inFreeNodeGroup {
+			// 遇到下一个 - name: 表示组结束
+			if strings.Contains(trimmed, "- name:") {
+				inFreeNodeGroup = false
+			} else {
+				continue
+			}
+		}
+
+		// 移除对其他组中 ❌ 免费节点引用的行
+		if strings.HasPrefix(trimmed, "- ❌ 免费节点") {
+			continue
+		}
+
+		result = append(result, line)
+	}
+
+	return strings.Join(result, "\n")
+}
+
+// stripFreeNodeComments 移除所有 FreeNode 标记注释行（无论 FreeNode 开关状态）
+func stripFreeNodeComments(config string) string {
+	lines := strings.Split(config, "\n")
+	var result []string
+	for _, line := range lines {
+		if strings.Contains(line, "#==================>>FreeNode<<==================") {
+			continue
+		}
+		result = append(result, line)
+	}
+	return strings.Join(result, "\n")
+}
+
+// formatNodeNames 将节点名称列表格式化为 YAML 列表项
+func formatNodeNames(names []string) string {
+	var sb strings.Builder
+	for _, name := range names {
+		sb.WriteString(fmt.Sprintf("      - %s\n", name))
+	}
+	return sb.String()
+}
+
+// replacePlaceholderLine 替换模板中的占位符整行：若 replacement 为空则移除整行，否则替换内容
+func replacePlaceholderLine(config, placeholder, replacement string) string {
+	lines := strings.Split(config, "\n")
+	var result []string
+	for _, line := range lines {
+		if strings.Contains(line, placeholder) {
+			if replacement != "" {
+				line = strings.ReplaceAll(line, placeholder, replacement)
+			} else {
+				continue // 跳过该行
+			}
+		}
+		result = append(result, line)
+	}
+	return strings.Join(result, "\n")
 }
 
 func buildProxyName(nu models.NodeUser, node models.Node) (string, string) {
@@ -269,7 +406,7 @@ func buildVMessConfig(nu models.NodeUser, node models.Node, name string, serverA
 		fmt.Sprintf("type: vmess"),
 		fmt.Sprintf("server: %s", serverAddr),
 		fmt.Sprintf("port: %d", node.Port),
-		fmt.Sprintf("uuid: %s", nu.UUID),
+		fmt.Sprintf("uuid: %s", nu.User.UUID),
 		fmt.Sprintf("alterId: %d", node.AlterID),
 		"cipher: auto",
 		"udp: true",
@@ -334,7 +471,7 @@ func buildVLESSConfig(nu models.NodeUser, node models.Node, name string, serverA
 		"type: vless",
 		fmt.Sprintf("server: %s", serverAddr),
 		fmt.Sprintf("port: %d", node.Port),
-		fmt.Sprintf("uuid: %s", nu.UUID),
+		fmt.Sprintf("uuid: %s", nu.User.UUID),
 		fmt.Sprintf("network: %s", transport),
 		"udp: true",
 	}
@@ -407,7 +544,7 @@ func buildTrojanConfig(nu models.NodeUser, node models.Node, name string, server
 		"type: trojan",
 		fmt.Sprintf("server: %s", serverAddr),
 		fmt.Sprintf("port: %d", node.Port),
-		fmt.Sprintf("password: %s", nu.UUID),
+		fmt.Sprintf("password: %s", nu.User.UUID),
 		"udp: true",
 	}
 
@@ -485,7 +622,7 @@ func buildShadowsocksConfig(nu models.NodeUser, node models.Node, name string, s
 		fmt.Sprintf("server: %s", serverAddr),
 		fmt.Sprintf("port: %d", node.Port),
 		fmt.Sprintf("cipher: %s", method),
-		fmt.Sprintf("password: %s", nu.UUID),
+		fmt.Sprintf("password: %s", nu.User.UUID),
 		"udp: true",
 	}
 

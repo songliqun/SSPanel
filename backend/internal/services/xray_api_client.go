@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	stdnet "net"
+
 	command "github.com/xtls/xray-core/app/proxyman/command"
 	proxyman "github.com/xtls/xray-core/app/proxyman"
 	statsService "github.com/xtls/xray-core/app/stats/command"
@@ -40,6 +42,7 @@ import (
 type XrayAPIClient struct {
 	addr    string
 	timeout int
+	apiKey  string
 
 	conn     *grpc.ClientConn
 	hsClient *command.HandlerServiceClient
@@ -49,8 +52,9 @@ type XrayAPIClient struct {
 // XrayAPIConfig Xray API 配置
 type XrayAPIConfig struct {
 	Host    string // Xray API 主机地址
-	Port    int    // Xray gRPC API 端口 (默认 10085)
+	Port    int    // Xray gRPC API 端口 (直接连接默认 10085，xray-proxy 默认 10086)
 	Timeout int    // 请求超时时间(秒)
+	APIKey  string // API Key (用于 xray-proxy 认证，留空表示直连)
 }
 
 // UserTraffic 用户流量信息
@@ -199,7 +203,7 @@ type NodeUserInfo struct {
 // NewXrayAPIClient 创建Xray API客户端
 func NewXrayAPIClient(cfg XrayAPIConfig) (*XrayAPIClient, error) {
 	if cfg.Port == 0 {
-		cfg.Port = 10085
+		cfg.Port = 10086 // 默认通过 xray-proxy
 	}
 	if cfg.Timeout == 0 {
 		cfg.Timeout = 30
@@ -208,7 +212,36 @@ func NewXrayAPIClient(cfg XrayAPIConfig) (*XrayAPIClient, error) {
 	return &XrayAPIClient{
 		addr:    fmt.Sprintf("%s:%d", cfg.Host, cfg.Port),
 		timeout: cfg.Timeout,
+		apiKey:  cfg.APIKey,
 	}, nil
+}
+
+// authDialFunc 返回一个带有认证逻辑的拨号函数 (用于 xray-proxy)
+//
+// 认证流程：客户端直接发送 "OK <key>\x00"，服务端直接读取验证。
+// 不再等待服务端挑战，消除了握手阶段的等待死锁。
+func authDialFunc(apiKey string) func(ctx context.Context, addr string) (net.Conn, error) {
+	return func(ctx context.Context, addr string) (net.Conn, error) {
+		deadline, _ := ctx.Deadline()
+		timeout := 10 * time.Second
+		if !deadline.IsZero() {
+			timeout = time.Until(deadline)
+			if timeout <= 0 {
+				timeout = 10 * time.Second
+			}
+		}
+		conn, err := stdnet.DialTimeout("tcp", addr, timeout)
+		if err != nil {
+			return nil, fmt.Errorf("连接失败: %w", err)
+		}
+		// 直接发送认证响应（不再等待服务端挑战）
+		response := fmt.Sprintf("OK %s\x00", apiKey)
+		if _, err := conn.Write([]byte(response)); err != nil {
+			conn.Close()
+			return nil, fmt.Errorf("发送认证响应失败: %w", err)
+		}
+		return conn, nil
+	}
 }
 
 // init 初始化 gRPC 连接
@@ -217,10 +250,17 @@ func (c *XrayAPIClient) init() error {
 		return nil
 	}
 
-	conn, err := grpc.NewClient(c.addr,
+	opts := []grpc.DialOption{
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithDefaultCallOptions(grpc.MaxCallSendMsgSize(1024*1024*1024)),
-	)
+	}
+
+	if c.apiKey != "" {
+		// 通过 xray-proxy 连接，使用认证拨号器
+		opts = append(opts, grpc.WithContextDialer(authDialFunc(c.apiKey)))
+	}
+
+	conn, err := grpc.NewClient(c.addr, opts...)
 	if err != nil {
 		return fmt.Errorf("failed to create gRPC client: %w", err)
 	}
@@ -466,12 +506,6 @@ func (c *XrayAPIClient) GetAllUserTraffic(reset bool) ([]*UserTraffic, error) {
 		users = []*UserTraffic{}
 	}
 	return users, nil
-}
-
-// ResetUserTraffic 重置单个用户流量
-func (c *XrayAPIClient) ResetUserTraffic(email string) error {
-	log.Printf("Note: ResetUserTraffic for %s - Xray API resets all stats via QueryStats", email)
-	return nil
 }
 
 // ResetAllTraffic 重置所有用户流量

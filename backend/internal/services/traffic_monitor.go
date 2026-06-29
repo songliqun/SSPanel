@@ -68,6 +68,7 @@ func (m *TrafficMonitor) checkOnce() {
 			Host:    server.Host,
 			Port:    server.XrayAPIPort,
 			Timeout: 30,
+			APIKey:  server.XrayAPIKey,
 		}
 
 		client, err := NewXrayAPIClient(apiConfig)
@@ -101,14 +102,21 @@ func (m *TrafficMonitor) checkOnce() {
 		userActiveMap[u.Email] = u.IsActive
 	}
 
-	// 获取所有 NodeUser: uuid -> {email, node_id, enable}
+	// 获取所有 NodeUser: userUUID -> {email, node_id, enable, user}
 	var allNodeUsers []models.NodeUser
-	db.Select("id", "uuid", "email", "node_id", "enable").Find(&allNodeUsers)
+	db.Select("id", "email", "node_id", "enable", "user_id").Preload("User").Find(&allNodeUsers)
 
-	nuMap := make(map[string]models.NodeUser) // uuid -> NodeUser
+	// userUUID -> NodeUser 映射（UUID 从 User 表获取）
+	nuMap := make(map[string]models.NodeUser)
 
 	for _, nu := range allNodeUsers {
-		nuMap[nu.UUID] = nu
+		userUUID := ""
+		if nu.User != nil {
+			userUUID = nu.User.UUID
+		}
+		if userUUID != "" {
+			nuMap[userUUID] = nu
+		}
 	}
 
 	// 按用户邮箱汇总流量
@@ -175,6 +183,7 @@ func (m *TrafficMonitor) checkOnce() {
 				Host:    server.Host,
 				Port:    server.XrayAPIPort,
 				Timeout: 30,
+				APIKey:  server.XrayAPIKey,
 			}
 
 			client, err := NewXrayAPIClient(apiConfig)
@@ -184,7 +193,11 @@ func (m *TrafficMonitor) checkOnce() {
 			}
 
 			inboundTag := nodeToInboundTag(node)
-			if err := client.AlterInboundRemoveUser(inboundTag, nu.UUID); err != nil {
+				userUUID := ""
+				if nu.User != nil {
+					userUUID = nu.User.UUID
+				}
+			if err := client.AlterInboundRemoveUser(inboundTag, userUUID); err != nil {
 				log.Printf("[TrafficMonitor] 从 Xray 移除 %s@%s 失败: %v", email, inboundTag, err)
 			} else {
 				log.Printf("[TrafficMonitor] 已从 Xray 移除超限用户 %s@%s", email, inboundTag)

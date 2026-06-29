@@ -43,6 +43,11 @@ func (s *UserService) CreateUser(c *gin.Context) {
 		return
 	}
 
+	// 自动生成 UUID
+	if user.UUID == "" {
+		user.UUID = generateUUID()
+	}
+
 	db := database.GetDB()
 	db.Create(&user)
 	c.JSON(201, user)
@@ -72,13 +77,24 @@ func (s *UserService) UpdateUser(c *gin.Context) {
 	}
 
 	db := database.GetDB()
-	db.Model(&models.User{}).Where("id = ?", id).Updates(map[string]interface{}{
-		"email":         req.Email,
-		"role":          req.Role,
-		"is_active":     req.IsActive,
-		"expires_at":    req.ExpiresAt,
-		"traffic_limit": req.TrafficLimit,
-	})
+	updates := map[string]interface{}{
+		"email":            req.Email,
+		"role":             req.Role,
+		"is_active":        req.IsActive,
+		"expires_at":       req.ExpiresAt,
+		"traffic_limit":    req.TrafficLimit,
+		"enable_free_node": req.EnableFreeNode,
+	}
+	if req.EnableFreeNode != nil {
+		updates["enable_free_node"] = *req.EnableFreeNode
+	} else {
+		// 请求体未包含该字段时，从 map 移除避免覆盖
+		delete(updates, "enable_free_node")
+	}
+	if req.UUID != "" {
+		updates["uuid"] = req.UUID
+	}
+	db.Model(&models.User{}).Where("id = ?", id).Updates(updates)
 
 	c.JSON(200, gin.H{"message": "User updated successfully"})
 }
@@ -121,11 +137,13 @@ func (s *UserService) ListUserNodes(c *gin.Context) {
 
 // UpdateUserRequest 更新用户请求体（避免直接绑定 models.User 导致 time.Time 解析失败）
 type UpdateUserRequest struct {
-	Email        string `json:"email"`
-	Role         string `json:"role"`
-	IsActive     bool   `json:"isActive"`
-	ExpiresAt    string `json:"expiresAt"`
-	TrafficLimit int64  `json:"trafficLimit"`
+	Email          string `json:"email"`
+	Role           string `json:"role"`
+	IsActive       bool   `json:"isActive"`
+	ExpiresAt      string `json:"expiresAt"`
+	TrafficLimit   int64  `json:"trafficLimit"`
+	UUID           string `json:"uuid"`
+	EnableFreeNode *bool  `json:"enableFreeNode,omitempty"`
 }
 
 // BatchSetUserNodesRequest 批量设置用户节点请求体
@@ -173,7 +191,6 @@ func (s *UserService) BatchSetUserNodes(c *gin.Context) {
 				NodeID: nodeID,
 				UserID: uint(userID),
 				Email:  user.Email,
-				UUID:   generateUUID(),
 				Enable: true,
 				Flow:   node.Flow, // 继承节点的 flow
 				Reset:  0,
