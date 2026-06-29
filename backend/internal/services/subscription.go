@@ -84,15 +84,11 @@ func (s *SubscriptionService) GetSubscriptionByToken(c *gin.Context) {
 	if expire > 0 {
 		userInfo += fmt.Sprintf("; expire=%d", expire)
 	}
+
+	// 设置所有 Clash/OpenClash 客户端识别订阅信息所需的响应头
 	c.Header("Subscription-Userinfo", userInfo)
-
-	// 更新间隔（分钟），OpenClash 用于自动更新
 	c.Header("profile-update-interval", "1440")
-
-	// 下载文件名
-	c.Header("content-disposition", "attachment; filename=config.yaml")
-
-	c.Header("Content-Type", "text/yaml; charset=utf-8")
+	c.Header("Content-Type", "text/plain; charset=utf-8")
 	c.String(200, config)
 }
 
