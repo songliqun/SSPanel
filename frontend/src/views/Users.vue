@@ -33,11 +33,15 @@
           </template>
         </el-table-column>
         <el-table-column prop="expiresAt" label="到期时间" width="180" />
-        <el-table-column label="操作" width="280">
+        <el-table-column label="操作" width="380">
           <template #default="{ row }">
             <el-button size="small" @click="copySubscriptionUrl(row)">
               <el-icon><CopyDocument /></el-icon>
               订阅地址
+            </el-button>
+            <el-button size="small" type="warning" @click="resetTraffic(row)">
+              <el-icon><Refresh /></el-icon>
+              重置流量
             </el-button>
             <el-button size="small" @click="showEditDialog(row)">编辑</el-button>
             <el-button size="small" type="danger" @click="deleteUser(row)">删除</el-button>
@@ -282,6 +286,20 @@ function formatTraffic(bytes: number): string {
   const sizes = ['B', 'KB', 'MB', 'GB', 'TB']
   const i = Math.floor(Math.log(bytes) / Math.log(k))
   return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i]
+}
+
+async function resetTraffic(row: any) {
+  await ElMessageBox.confirm(`确定要重置用户 "${row.username}" 的已用流量吗？`, '提示', {
+    type: 'warning',
+  })
+  try {
+    await userAPI.resetTraffic(row.id)
+    ElMessage.success('流量已重置')
+    loadUsers()
+  } catch (error) {
+    console.error(error)
+    ElMessage.error('重置流量失败')
+  }
 }
 
 async function deleteUser(row: any) {

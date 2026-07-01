@@ -116,9 +116,16 @@ async function handleRegisterSubmit() {
     if (valid) {
       registerLoading.value = true
       try {
-        await authAPI.register(registerForm)
-        ElMessage.success('注册成功，请登录')
+        const data = await authAPI.register(registerForm)
+        userStore.setToken(data.token)
+        userStore.setUserInfo(data.user)
+        ElMessage.success('注册成功')
         registerVisible.value = false
+        if (data.user.role === 'admin') {
+          router.push('/dashboard')
+        } else {
+          router.push('/my')
+        }
       } catch (error: any) {
         console.error(error)
       } finally {

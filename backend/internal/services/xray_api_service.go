@@ -5,6 +5,7 @@ import (
 	"SSPanel/internal/models"
 	"fmt"
 	"log"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -71,6 +72,14 @@ func (s *XrayAPIService) UpdateService(c *gin.Context) {
 	}
 
 	db := database.GetDB()
+
+	// 读取旧配置，判断连接信息是否变更
+	var oldServer models.Server
+	db.First(&oldServer, id)
+	if oldServer.Host != req.Host || oldServer.XrayAPIPort != req.XrayAPIPort {
+		RemoveClient(oldServer.Host, oldServer.XrayAPIPort)
+	}
+
 	db.Model(&models.Server{}).Where("id = ?", id).Updates(map[string]interface{}{
 		"name":          req.Name,
 		"host":          req.Host,
@@ -86,6 +95,13 @@ func (s *XrayAPIService) UpdateService(c *gin.Context) {
 func (s *XrayAPIService) DeleteService(c *gin.Context) {
 	id := c.Param("id")
 	db := database.GetDB()
+
+	// 提前读取服务器信息，用于清理连接池
+	var server models.Server
+	db.First(&server, id)
+	if server.ID != 0 {
+		RemoveClient(server.Host, server.XrayAPIPort)
+	}
 
 	db.Transaction(func(tx *gorm.DB) error {
 		tx.Where("server_id = ?", id).Delete(&models.Node{})
@@ -109,23 +125,16 @@ func (s *XrayAPIService) TestServiceConnection(c *gin.Context) {
 		return
 	}
 
-	// 使用Xray gRPC客户端测试连接
-	apiConfig := XrayAPIConfig{
-		Host:    server.Host,
-		Port:    server.XrayAPIPort,
-		Timeout: 30,
-		APIKey:  server.XrayAPIKey,
-	}
-
-	client, err := NewXrayAPIClient(apiConfig)
+	// 从连接池获取 Xray gRPC 客户端
+	cfg := GetServerConfig(server.Host, server.XrayAPIPort, server.XrayAPIKey)
+	client, err := GetClient(cfg)
 	if err != nil {
 		c.JSON(500, gin.H{
 			"success": false,
-			"error":   fmt.Sprintf("Failed to create API client: %v", err),
+			"error":   fmt.Sprintf("Failed to get API client: %v", err),
 		})
 		return
 	}
-	defer client.Close()
 
 	// 使用详细测试方法（含延迟测量）
 	result, err := client.TestConnectionDetail()
@@ -186,7 +195,7 @@ func enrichInboundsWithNodeData(db *gorm.DB, serverID uint, inbounds []*InboundD
 			if node.SniffingDestOverride != "" {
 				ib.Sniffing.DestOverride = splitAndTrim(node.SniffingDestOverride)
 			} else {
-				ib.Sniffing.DestOverride = []string{"http", "tls", "quic"}
+				ib.Sniffing.DestOverride = []string{"http", "tls"}
 			}
 		} else if ib.Sniffing == nil {
 			// DB 中未匹配到节点（可能未启用或未关联），设置默认 sniffing
@@ -215,20 +224,13 @@ func (s *XrayAPIService) SyncServiceToXray(c *gin.Context) {
 		return
 	}
 
-	// 创建Xray gRPC客户端
-	apiConfig := XrayAPIConfig{
-		Host:    server.Host,
-		Port:    server.XrayAPIPort,
-		Timeout: 30,
-		APIKey:  server.XrayAPIKey,
-	}
-
-	client, err := NewXrayAPIClient(apiConfig)
+	// 从连接池获取 Xray gRPC 客户端
+	apiCfg := GetServerConfig(server.Host, server.XrayAPIPort, server.XrayAPIKey)
+	client, err := GetClient(apiCfg)
 	if err != nil {
-		c.JSON(500, gin.H{"error": fmt.Sprintf("Failed to create API client: %v", err)})
+		c.JSON(500, gin.H{"error": fmt.Sprintf("Failed to get API client: %v", err)})
 		return
 	}
-	defer client.Close()
 
 	// 验证连接
 	if err := client.TestConnection(); err != nil {
@@ -406,54 +408,89 @@ func isSystemInbound(tag string) bool {
 	return tag == "api" || tag == "dns" || tag == "default_outbound" || tag == "block" || tag == "block-inbound"
 }
 
+// isDeadlineExceeded 判断错误是否为 gRPC 超时
+func isDeadlineExceeded(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(err.Error(), "DeadlineExceeded")
+}
+
+// executeWithRetry 执行 Xray gRPC 操作，若超时则自动重建连接并重试一次
+// 适用于所有可能因长连接损坏而失败的 gRPC 操作
+func (s *XrayAPIService) executeWithRetry(db *gorm.DB, server *models.Server, label string, action func(*XrayAPIClient) error) error {
+	client, err := s.getXrayClient(db, server.ID)
+	if err != nil {
+		log.Printf("[%s] Failed to get Xray client: %v", label, err)
+		return err
+	}
+	defer client.Close()
+
+	if err := action(client); err != nil && isDeadlineExceeded(err) {
+		log.Printf("[%s] Operation failed with deadline exceeded: %v — 尝试重建连接并重试", label, err)
+		ResetClient(server.Host, server.XrayAPIPort)
+
+		// 重新获取客户端并重试
+		newClient, err2 := s.getXrayClient(db, server.ID)
+		if err2 != nil {
+			log.Printf("[%s] Failed to get Xray client after reset: %v", label, err2)
+			return fmt.Errorf("%w (reconnect failed: %v)", err, err2)
+		}
+		defer newClient.Close()
+
+		if err2 := action(newClient); err2 != nil {
+			return err2
+		}
+		log.Printf("[%s] Operation succeeded after retry", label)
+	} else if err != nil {
+		return err
+	}
+	return nil
+}
+
 // nodeToInboundInfo 将 Node 模型转换为 NodeInboundInfo
 func nodeToInboundInfo(node models.Node) NodeInboundInfo {
 	return NodeInboundInfo{
-		Tag:            nodeToInboundTag(node),
-		Name:           node.Name,
-		Protocol:       node.Protocol,
-		Address:        node.Address,
-		Listen:         node.Listen,
-		Port:           node.Port,
-		Transport:      node.Transport,
-		Path:           node.Path,
-		Host:           node.Host,
-		TLS:            node.TLS,
-		SNI:            node.SNI,
-		StreamSecurity: node.StreamSecurity,
-		// TLS/REALITY 高级参数
-		Fingerprint:   node.Fingerprint,
-		ALPN:          node.ALPN,
-		AllowInsecure: node.AllowInsecure,
-		RealityDest:   node.RealityDest,
-		RealityXver:   node.RealityXver,
-		RealityShortID: node.RealityShortID,
-		RealitySpiderX:   node.RealitySpiderX,
-		RealityPrivateKey: node.RealityPrivateKey,
+		Tag:                nodeToInboundTag(node),
+		Name:               node.Name,
+		Protocol:           node.Protocol,
+		Address:            node.Address,
+		Listen:             node.Listen,
+		Port:               node.Port,
+		Transport:          node.Transport,
+		Path:               node.Path,
+		Host:               node.Host,
+		SNI:                node.SNI,
+		StreamSecurity:     node.StreamSecurity,
+		Fingerprint:        node.Fingerprint,
+		ALPN:               node.ALPN,
+		AllowInsecure:      node.AllowInsecure,
+		RealityDest:        node.RealityDest,
+		RealityXver:        node.RealityXver,
+		RealityShortID:     node.RealityShortID,
+		RealitySpiderX:     node.RealitySpiderX,
+		RealityPrivateKey:  node.RealityPrivateKey,
+		RealityPublicKey:   node.RealityPublicKey,
 		RealityServerNames: node.RealityServerNames,
-		// Sniffing
-		SniffingEnabled:      node.SniffingEnabled,
+		SniffingEnabled:    node.SniffingEnabled,
 		SniffingDestOverride: node.SniffingDestOverride,
-		SniffingRouteOnly:    node.SniffingRouteOnly,
-		// 传输层高级参数
-		ServiceName:   node.ServiceName,
-		HeaderType:    node.HeaderType,
-		QuicSecurity:  node.QuicSecurity,
-		QuicKey:       node.QuicKey,
-		QuicType:      node.QuicType,
-		GrpcMultiMode: node.GrpcMultiMode,
-		GrpcIdleTimeout: node.GrpcIdleTimeout,
-		GrpcHealthCheck: node.GrpcHealthCheck,
-		GrpcPermitWithoutStream: node.GrpcPermitWithoutStream,
-		HTTPUpHost:    node.HTTPUpHost,
-		HTTPUpPath:    node.HTTPUpPath,
-		XHTTPMode:     node.XHTTPMode,
-		XHTTPPRName:   node.XHTTPPRName,
-		XHTTPExtra:    node.XHTTPExtra,
-		// 协议特定参数
-		Method:      node.Method,
-		UserLevel:   node.UserLevel,
-		TrojanFlood: node.TrojanFlood,
+		SniffingRouteOnly:  node.SniffingRouteOnly,
+		ServiceName:        node.ServiceName,
+		HeaderType:         node.HeaderType,
+		GrpcMultiMode:      node.GrpcMultiMode,
+		HTTPUpHost:         node.HTTPUpHost,
+		HTTPUpPath:         node.HTTPUpPath,
+		WsHeartbeatPeriod:  node.WsHeartbeatPeriod,
+		KcpMtu:             node.KcpMtu,
+		KcpTti:             node.KcpTti,
+		KcpUplinkCapacity:  node.KcpUplinkCapacity,
+		KcpDownlinkCapacity: node.KcpDownlinkCapacity,
+		HysteriaUdpIdleTimeout: node.HysteriaUdpIdleTimeout,
+		HysteriaVersion:    node.HysteriaVersion,
+		SplitHTTPMode:      node.SplitHTTPMode,
+		SplitHTTPHeaders:   node.SplitHTTPHeaders,
+		Method:             node.Method,
+		UserLevel:          node.UserLevel,
 	}
 }
 
@@ -463,24 +500,27 @@ func (s *XrayAPIService) AddNodeToXray(node *models.Node) {
 		return
 	}
 	db := database.GetDB()
-	client, err := s.getXrayClient(db, node.ServerID)
-	if err != nil {
-		log.Printf("[AddNode] Failed to get Xray client for node %s: %v", node.Name, err)
+
+	var server models.Server
+	if err := db.First(&server, node.ServerID).Error; err != nil {
+		log.Printf("[AddNode] Server %d not found for node %s: %v", node.ServerID, node.Name, err)
 		return
 	}
-	defer client.Close()
 
 	inboundTag := nodeToInboundTag(*node)
 	inboundInfo := nodeToInboundInfo(*node)
 
-	// 添加入站
-	if err := client.AddInbound(inboundInfo); err != nil {
-		log.Printf("[AddNode] Failed to create inbound %s for node %s: %v", inboundTag, node.Name, err)
-		return
+	err := s.executeWithRetry(db, &server, fmt.Sprintf("[AddNode] Node %s", node.Name), func(client *XrayAPIClient) error {
+		if err := client.AddInbound(inboundInfo); err != nil {
+			log.Printf("[AddNode] Failed to create inbound %s for node %s: %v", inboundTag, node.Name, err)
+			return err
+		}
+		s.syncNodeUsers(client, *node)
+		return nil
+	})
+	if err != nil {
+		log.Printf("[AddNode] Failed to add node %s to Xray: %v", node.Name, err)
 	}
-
-	// 同步用户
-	s.syncNodeUsers(client, *node)
 }
 
 // RemoveNodeFromXray 从 Xray 移除节点入站（供 NodeService.DeleteNode 调用）
@@ -489,21 +529,22 @@ func (s *XrayAPIService) RemoveNodeFromXray(node *models.Node) {
 		return
 	}
 	db := database.GetDB()
-	client, err := s.getXrayClient(db, node.ServerID)
-	if err != nil {
-		log.Printf("[RemoveNode] %v", err)
+
+	var server models.Server
+	if err := db.First(&server, node.ServerID).Error; err != nil {
+		log.Printf("[RemoveNode] Server %d not found for node %s: %v", node.ServerID, node.Name, err)
 		return
 	}
-	defer client.Close()
 
 	inboundTag := nodeToInboundTag(*node)
 
-	// 先删除入站（会同时清除用户）
-	if err := client.RemoveInbound(inboundTag); err != nil {
+	err := s.executeWithRetry(db, &server, fmt.Sprintf("[RemoveNode] Node %s", node.Name), func(client *XrayAPIClient) error {
+		return client.RemoveInbound(inboundTag)
+	})
+	if err != nil {
 		log.Printf("[RemoveNode] Failed to remove inbound %s: %v", inboundTag, err)
-		return
 	}
-	}
+}
 
 // UpdateNodeInXray 更新节点（重建入站 + 同步用户）
 func (s *XrayAPIService) UpdateNodeInXray(node *models.Node) {
@@ -512,28 +553,33 @@ func (s *XrayAPIService) UpdateNodeInXray(node *models.Node) {
 		return
 	}
 	db := database.GetDB()
-	client, err := s.getXrayClient(db, node.ServerID)
-	if err != nil {
-		log.Printf("[UpdateNode] Node %s (id=%d, serverId=%d): Failed to get Xray client: %v", node.Name, node.ID, node.ServerID, err)
+
+	var server models.Server
+	if err := db.First(&server, node.ServerID).Error; err != nil {
+		log.Printf("[UpdateNode] Node %s (id=%d): Server %d not found: %v", node.Name, node.ID, node.ServerID, err)
 		return
 	}
-	defer client.Close()
 
 	inboundTag := nodeToInboundTag(*node)
-
-	// 先删除旧入站，再创建新的
-	if err := client.RemoveInbound(inboundTag); err != nil {
-		log.Printf("[UpdateNode] Node %s: Failed to remove old inbound %s (may not exist): %v", node.Name, inboundTag, err)
-	}
 	inboundInfo := nodeToInboundInfo(*node)
-	if err := client.AddInbound(inboundInfo); err != nil {
-		log.Printf("[UpdateNode] Node %s (id=%d): Failed to create inbound %s: %v", node.Name, node.ID, inboundTag, err)
-		return
-	}
-	log.Printf("[UpdateNode] Node %s (id=%d): Inbound %s created successfully in Xray", node.Name, node.ID, inboundTag)
 
-	// 重新同步用户
-	s.syncNodeUsers(client, *node)
+	label := fmt.Sprintf("[UpdateNode] Node %s", node.Name)
+
+	err := s.executeWithRetry(db, &server, label, func(client *XrayAPIClient) error {
+		// 先删除旧入站（如果不存在也不报错）
+		_ = client.RemoveInbound(inboundTag)
+		// 创建新的入站
+		if err := client.AddInbound(inboundInfo); err != nil {
+			log.Printf("[UpdateNode] Node %s (id=%d): Failed to create inbound %s: %v", node.Name, node.ID, inboundTag, err)
+			return err
+		}
+		log.Printf("[UpdateNode] Node %s (id=%d): Inbound %s created successfully in Xray", node.Name, node.ID, inboundTag)
+		s.syncNodeUsers(client, *node)
+		return nil
+	})
+	if err != nil {
+		log.Printf("[UpdateNode] Node %s (id=%d): Failed to update node in Xray: %v", node.Name, node.ID, err)
+	}
 }
 
 // ToggleNodeInXray 切换节点启用状态
@@ -542,28 +588,36 @@ func (s *XrayAPIService) ToggleNodeInXray(node *models.Node) {
 		return
 	}
 	db := database.GetDB()
-	client, err := s.getXrayClient(db, node.ServerID)
-	if err != nil {
-		log.Printf("[ToggleNode] %v", err)
+
+	var server models.Server
+	if err := db.First(&server, node.ServerID).Error; err != nil {
+		log.Printf("[ToggleNode] Server %d not found for node %s: %v", node.ServerID, node.Name, err)
 		return
 	}
-	defer client.Close()
 
 	inboundTag := nodeToInboundTag(*node)
 
 	if node.Enable {
 		// 启用：创建入站 + 同步用户
 		inboundInfo := nodeToInboundInfo(*node)
-		if err := client.AddInbound(inboundInfo); err != nil {
-			log.Printf("[ToggleNode] Failed to create inbound %s: %v", inboundTag, err)
-			return
+		err := s.executeWithRetry(db, &server, fmt.Sprintf("[ToggleNode] Node %s (enable)", node.Name), func(client *XrayAPIClient) error {
+			if err := client.AddInbound(inboundInfo); err != nil {
+				log.Printf("[ToggleNode] Failed to create inbound %s: %v", inboundTag, err)
+				return err
+			}
+			s.syncNodeUsers(client, *node)
+			return nil
+		})
+		if err != nil {
+			log.Printf("[ToggleNode] Failed to enable node %s: %v", node.Name, err)
 		}
-		s.syncNodeUsers(client, *node)
 	} else {
 		// 禁用：移除入站
-		if err := client.RemoveInbound(inboundTag); err != nil {
-			log.Printf("[ToggleNode] Failed to remove inbound %s: %v", inboundTag, err)
-			return
+		err := s.executeWithRetry(db, &server, fmt.Sprintf("[ToggleNode] Node %s (disable)", node.Name), func(client *XrayAPIClient) error {
+			return client.RemoveInbound(inboundTag)
+		})
+		if err != nil {
+			log.Printf("[ToggleNode] Failed to disable node %s: %v", node.Name, err)
 		}
 	}
 }
@@ -659,7 +713,7 @@ func (s *XrayAPIService) SyncNodeUsersByID(nodeID uint) error {
 	return nil
 }
 
-// getXrayClient 创建 Xray API 客户端（内部工具方法）
+// getXrayClient 从连接池获取 Xray API 客户端（内部工具方法）
 func (s *XrayAPIService) getXrayClient(db *gorm.DB, serverID uint) (*XrayAPIClient, error) {
 	var server models.Server
 	if err := db.First(&server, serverID).Error; err != nil {
@@ -669,19 +723,10 @@ func (s *XrayAPIService) getXrayClient(db *gorm.DB, serverID uint) (*XrayAPIClie
 		return nil, fmt.Errorf("server %d is disabled", serverID)
 	}
 
-	apiConfig := XrayAPIConfig{
-		Host:    server.Host,
-		Port:    server.XrayAPIPort,
-		Timeout: 30,
-		APIKey:  server.XrayAPIKey,
-	}
-	client, err := NewXrayAPIClient(apiConfig)
+	cfg := GetServerConfig(server.Host, server.XrayAPIPort, server.XrayAPIKey)
+	client, err := GetClient(cfg)
 	if err != nil {
 		return nil, err
-	}
-
-	if err := client.TestConnection(); err != nil {
-		return nil, fmt.Errorf("Xray connection failed: %v", err)
 	}
 
 	return client, nil
@@ -703,19 +748,12 @@ func (s *XrayAPIService) GetServiceTraffic(c *gin.Context) {
 		return
 	}
 
-	apiConfig := XrayAPIConfig{
-		Host:    server.Host,
-		Port:    server.XrayAPIPort,
-		Timeout: 30,
-		APIKey:  server.XrayAPIKey,
-	}
-
-	client, err := NewXrayAPIClient(apiConfig)
+	apiCfg := GetServerConfig(server.Host, server.XrayAPIPort, server.XrayAPIKey)
+	client, err := GetClient(apiCfg)
 	if err != nil {
-		c.JSON(500, gin.H{"error": fmt.Sprintf("Failed to create API client: %v", err)})
+		c.JSON(500, gin.H{"error": fmt.Sprintf("Failed to get API client: %v", err)})
 		return
 	}
-	defer client.Close()
 
 	// 获取该服务的所有节点用户
 	var nodes []models.Node
@@ -765,19 +803,12 @@ func (s *XrayAPIService) ResetServiceTraffic(c *gin.Context) {
 		return
 	}
 
-	apiConfig := XrayAPIConfig{
-		Host:    server.Host,
-		Port:    server.XrayAPIPort,
-		Timeout: 30,
-		APIKey:  server.XrayAPIKey,
-	}
-
-	client, err := NewXrayAPIClient(apiConfig)
+	apiCfg := GetServerConfig(server.Host, server.XrayAPIPort, server.XrayAPIKey)
+	client, err := GetClient(apiCfg)
 	if err != nil {
-		c.JSON(500, gin.H{"error": fmt.Sprintf("Failed to create API client: %v", err)})
+		c.JSON(500, gin.H{"error": fmt.Sprintf("Failed to get API client: %v", err)})
 		return
 	}
-	defer client.Close()
 
 	// Xray Stats API 不支持按单个用户重置统计，统一重置所有统计以保持数据一致
 	if err := client.ResetAllTraffic(); err != nil {

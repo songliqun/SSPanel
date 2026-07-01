@@ -44,6 +44,7 @@ export const userAPI = {
   userNodes: (id: number) => request.get(`/users/${id}/nodes`),
   batchSetNodes: (id: number, data: { nodeIds: number[] }) => request.put(`/users/${id}/nodes`, data),
   subscriptionUrl: (id: number) => request.get(`/users/${id}/subscription-url`),
+  resetTraffic: (id: number) => request.post(`/users/${id}/reset-traffic`),
 }
 
 // 统计 API
@@ -52,6 +53,9 @@ export const statsAPI = {
   getUserStats: () => request.get('/stats/users'),
   getTrafficStats: () => request.get('/stats/traffic'),
   getRecentLogs: () => request.get('/stats/logs'),
+  getNodeTraffic: () => request.get('/stats/node-traffic'),
+  getTrafficTimeline: () => request.get('/stats/traffic-timeline'),
+  getServerTraffic24h: () => request.get('/stats/server-traffic-24h'),
 }
 
 // 设置 API

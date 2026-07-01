@@ -372,10 +372,14 @@ func buildProxyConfigSingle(nu models.NodeUser, node models.Node, name string, s
 		return buildVMessConfig(nu, node, name, serverAddr)
 	case "vless":
 		return buildVLESSConfig(nu, node, name, serverAddr)
-	case "trojan":
-		return buildTrojanConfig(nu, node, name, serverAddr)
 	case "shadowsocks":
 		return buildShadowsocksConfig(nu, node, name, serverAddr)
+	case "shadowsocks_2022":
+		return buildShadowsocks2022Config(nu, node, name, serverAddr)
+	case "trojan":
+		return buildTrojanConfig(nu, node, name, serverAddr)
+	case "hysteria":
+		return buildHysteriaConfig(nu, node, name, serverAddr)
 	default:
 		return ""
 	}
@@ -426,7 +430,7 @@ func buildVMessConfig(nu models.NodeUser, node models.Node, name string, serverA
 			inner = append(inner, flowNestedMap("headers", []string{fmt.Sprintf("Host: %s", host)}))
 		}
 		pairs = append(pairs, flowNestedMap("httpupgrade-opts", inner))
-	} else if transport == "splithttp" || transport == "xhttp" {
+	} else if transport == "splithttp" {
 		inner := []string{fmt.Sprintf("path: %s", node.Path)}
 		if node.Host != "" {
 			inner = append(inner, flowNestedMap("headers", []string{fmt.Sprintf("Host: %s", node.Host)}))
@@ -434,9 +438,8 @@ func buildVMessConfig(nu models.NodeUser, node models.Node, name string, serverA
 		pairs = append(pairs, flowNestedMap("splithttp-opts", inner))
 	}
 
-	// TLS / REALITY
-	streamSecurity := strings.ToLower(node.StreamSecurity)
-	if streamSecurity == "tls" || node.TLS {
+	// TLS 仅（VMess 不支持 REALITY）
+	if node.StreamSecurity == "tls" {
 		pairs = append(pairs, "tls: true")
 		pairs = append(pairs, fmt.Sprintf("skip-cert-verify: %v", node.AllowInsecure))
 		sni := node.SNI
@@ -449,8 +452,6 @@ func buildVMessConfig(nu models.NodeUser, node models.Node, name string, serverA
 		if node.Fingerprint != "" {
 			pairs = append(pairs, fmt.Sprintf("client-fingerprint: %s", node.Fingerprint))
 		}
-	} else if streamSecurity == "reality" {
-		pairs = append(pairs, writeRealityPairs(node)...)
 	}
 
 	return flowMap(pairs)
@@ -499,7 +500,7 @@ func buildVLESSConfig(nu models.NodeUser, node models.Node, name string, serverA
 			inner = append(inner, flowNestedMap("headers", []string{fmt.Sprintf("Host: %s", host)}))
 		}
 		pairs = append(pairs, flowNestedMap("httpupgrade-opts", inner))
-	} else if transport == "splithttp" || transport == "xhttp" {
+	} else if transport == "splithttp" {
 		inner := []string{fmt.Sprintf("path: %s", node.Path)}
 		if node.Host != "" {
 			inner = append(inner, flowNestedMap("headers", []string{fmt.Sprintf("Host: %s", node.Host)}))
@@ -509,84 +510,7 @@ func buildVLESSConfig(nu models.NodeUser, node models.Node, name string, serverA
 
 	// TLS / REALITY
 	streamSecurity := strings.ToLower(node.StreamSecurity)
-	if streamSecurity == "tls" || node.TLS {
-		pairs = append(pairs, "tls: true")
-		pairs = append(pairs, fmt.Sprintf("skip-cert-verify: %v", node.AllowInsecure))
-		sni := node.SNI
-		if sni == "" {
-			sni = node.Host
-		}
-		if sni != "" {
-			pairs = append(pairs, fmt.Sprintf("servername: %s", sni))
-		}
-		if node.Fingerprint != "" {
-			pairs = append(pairs, fmt.Sprintf("client-fingerprint: %s", node.Fingerprint))
-		}
-	} else if streamSecurity == "reality" {
-		pairs = append(pairs, writeRealityPairs(node)...)
-	}
-
-	return flowMap(pairs)
-}
-
-func buildTrojanConfig(nu models.NodeUser, node models.Node, name string, serverAddr string) string {
-	transport := strings.ToLower(node.Transport)
-	if transport == "" {
-		transport = "tcp"
-	}
-
-	pairs := []string{
-		fmt.Sprintf("name: \"%s\"", name),
-		"type: trojan",
-		fmt.Sprintf("server: %s", serverAddr),
-		fmt.Sprintf("port: %d", node.Port),
-		fmt.Sprintf("password: %s", nu.User.UUID),
-		"udp: true",
-	}
-
-	// Flow（与 VLESS 一致：优先 NodeUser，其次 Node）
-	flow := nu.Flow
-	if flow == "" {
-		flow = node.Flow
-	}
-	if flow != "" {
-		pairs = append(pairs, fmt.Sprintf("flow: %s", flow))
-	}
-
-	// 传输层参数
-	if transport == "ws" {
-		pairs = append(pairs, "network: ws")
-		inner := []string{fmt.Sprintf("path: %s", node.Path)}
-		if node.Host != "" {
-			inner = append(inner, flowNestedMap("headers", []string{fmt.Sprintf("Host: %s", node.Host)}))
-		}
-		pairs = append(pairs, flowNestedMap("ws-opts", inner))
-	} else if transport == "grpc" {
-		pairs = append(pairs, "network: grpc")
-		pairs = append(pairs, flowNestedMap("grpc-opts", []string{fmt.Sprintf("grpc-service-name: %s", node.ServiceName)}))
-	} else if transport == "httpupgrade" {
-		pairs = append(pairs, "network: httpupgrade")
-		host := node.HTTPUpHost
-		if host == "" {
-			host = node.Host
-		}
-		inner := []string{fmt.Sprintf("path: %s", node.Path)}
-		if host != "" {
-			inner = append(inner, flowNestedMap("headers", []string{fmt.Sprintf("Host: %s", host)}))
-		}
-		pairs = append(pairs, flowNestedMap("httpupgrade-opts", inner))
-	} else if transport == "splithttp" || transport == "xhttp" {
-		pairs = append(pairs, "network: splithttp")
-		inner := []string{fmt.Sprintf("path: %s", node.Path)}
-		if node.Host != "" {
-			inner = append(inner, flowNestedMap("headers", []string{fmt.Sprintf("Host: %s", node.Host)}))
-		}
-		pairs = append(pairs, flowNestedMap("splithttp-opts", inner))
-	}
-
-	// TLS / REALITY
-	streamSecurity := strings.ToLower(node.StreamSecurity)
-	if streamSecurity == "tls" || node.TLS {
+	if node.StreamSecurity == "tls" {
 		pairs = append(pairs, "tls: true")
 		pairs = append(pairs, fmt.Sprintf("skip-cert-verify: %v", node.AllowInsecure))
 		sni := node.SNI
@@ -620,6 +544,94 @@ func buildShadowsocksConfig(nu models.NodeUser, node models.Node, name string, s
 		fmt.Sprintf("cipher: %s", method),
 		fmt.Sprintf("password: %s", nu.User.UUID),
 		"udp: true",
+	}
+
+	return flowMap(pairs)
+}
+
+func buildShadowsocks2022Config(nu models.NodeUser, node models.Node, name string, serverAddr string) string {
+	pairs := []string{
+		fmt.Sprintf("name: \"%s\"", name),
+		"type: ss",
+		fmt.Sprintf("server: %s", serverAddr),
+		fmt.Sprintf("port: %d", node.Port),
+		"cipher: 2022-blake3-aes-128-gcm",
+		fmt.Sprintf("password: %s", nu.User.UUID),
+		"udp: true",
+	}
+
+	return flowMap(pairs)
+}
+
+func buildHysteriaConfig(nu models.NodeUser, node models.Node, name string, serverAddr string) string {
+	pairs := []string{
+		fmt.Sprintf("name: \"%s\"", name),
+		"type: hysteria",
+		fmt.Sprintf("server: %s", serverAddr),
+		fmt.Sprintf("port: %d", node.Port),
+		fmt.Sprintf("auth: %s", nu.User.UUID),
+		"udp: true",
+	}
+
+	return flowMap(pairs)
+}
+
+func buildTrojanConfig(nu models.NodeUser, node models.Node, name string, serverAddr string) string {
+	transport := strings.ToLower(node.Transport)
+	if transport == "" {
+		transport = "tcp"
+	}
+
+	pairs := []string{
+		fmt.Sprintf("name: \"%s\"", name),
+		"type: trojan",
+		fmt.Sprintf("server: %s", serverAddr),
+		fmt.Sprintf("port: %d", node.Port),
+		fmt.Sprintf("password: %s", nu.User.UUID),
+		"udp: true",
+	}
+
+	// 传输层参数
+	if transport == "ws" {
+		inner := []string{fmt.Sprintf("path: %s", node.Path)}
+		if node.Host != "" {
+			inner = append(inner, flowNestedMap("headers", []string{fmt.Sprintf("Host: %s", node.Host)}))
+		}
+		pairs = append(pairs, flowNestedMap("ws-opts", inner))
+	} else if transport == "grpc" {
+		pairs = append(pairs, flowNestedMap("grpc-opts", []string{fmt.Sprintf("grpc-service-name: %s", node.ServiceName)}))
+	} else if transport == "httpupgrade" {
+		host := node.HTTPUpHost
+		if host == "" {
+			host = node.Host
+		}
+		inner := []string{fmt.Sprintf("path: %s", node.Path)}
+		if host != "" {
+			inner = append(inner, flowNestedMap("headers", []string{fmt.Sprintf("Host: %s", host)}))
+		}
+		pairs = append(pairs, flowNestedMap("httpupgrade-opts", inner))
+	} else if transport == "splithttp" {
+		inner := []string{fmt.Sprintf("path: %s", node.Path)}
+		if node.Host != "" {
+			inner = append(inner, flowNestedMap("headers", []string{fmt.Sprintf("Host: %s", node.Host)}))
+		}
+		pairs = append(pairs, flowNestedMap("splithttp-opts", inner))
+	}
+
+	// TLS 仅（Trojan 不支持 REALITY）
+	if node.StreamSecurity == "tls" {
+		pairs = append(pairs, "tls: true")
+		pairs = append(pairs, fmt.Sprintf("skip-cert-verify: %v", node.AllowInsecure))
+		sni := node.SNI
+		if sni == "" {
+			sni = node.Host
+		}
+		if sni != "" {
+			pairs = append(pairs, fmt.Sprintf("servername: %s", sni))
+		}
+		if node.Fingerprint != "" {
+			pairs = append(pairs, fmt.Sprintf("client-fingerprint: %s", node.Fingerprint))
+		}
 	}
 
 	return flowMap(pairs)

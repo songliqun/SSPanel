@@ -33,14 +33,18 @@ func main() {
 	// 初始化数据库
 	database.InitDB(cfg.DatabasePath)
 
+	// 初始化 Xray 长连接池
+	services.InitConnectionPool()
+	defer services.StopConnectionPool()
+
 	// 初始化服务
 	authService := services.NewAuthServiceWithSecret(cfg.JWTSecret)
 
 	// 创建 Gin 引擎
 	r := setupRouter(cfg, authService)
 
-	// 启动流量监控后台任务（60秒轮询一次）
-	services.StartTrafficMonitor(60 * time.Second)
+	// 启动流量监控后台任务（15秒轮询一次，利用长连接池降低延迟）
+	services.StartTrafficMonitor(15 * time.Second)
 
 	// 启动服务器
 	log.Printf("Server starting on port %s...", cfg.Port)
@@ -216,6 +220,7 @@ func setupRouter(cfg *config.Config, authService *services.AuthService) *gin.Eng
 		admin.DELETE("/users/:id", services.NewUserService().DeleteUser)
 		admin.GET("/users/:id/nodes", services.NewUserService().ListUserNodes)
 		admin.PUT("/users/:id/nodes", services.NewUserService().BatchSetUserNodes)
+		admin.POST("/users/:id/reset-traffic", services.NewUserService().ResetUserTraffic)
 		admin.GET("/users/:id/subscription-url", subscriptionService.GetUserSubscriptionURL)
 
 		// Xray API服务管理路由
@@ -231,10 +236,14 @@ func setupRouter(cfg *config.Config, authService *services.AuthService) *gin.Eng
 		admin.POST("/xray/services/:id/reset-traffic", xrayAPI.ResetServiceTraffic)
 
 		// 统计路由
-		admin.GET("/stats/overview", services.NewStatsService().GetOverview)
-		admin.GET("/stats/users", services.NewStatsService().GetUserStats)
-		admin.GET("/stats/traffic", services.NewStatsService().GetTrafficStats)
-		admin.GET("/stats/logs", services.NewStatsService().GetRecentLogs)
+		statsSvc := services.NewStatsService()
+		admin.GET("/stats/overview", statsSvc.GetOverview)
+		admin.GET("/stats/users", statsSvc.GetUserStats)
+		admin.GET("/stats/traffic", statsSvc.GetTrafficStats)
+		admin.GET("/stats/logs", statsSvc.GetRecentLogs)
+		admin.GET("/stats/node-traffic", statsSvc.GetNodeTraffic)
+		admin.GET("/stats/traffic-timeline", statsSvc.GetTrafficTimeline)
+		admin.GET("/stats/server-traffic-24h", statsSvc.GetServerTraffic24h)
 
 		// 设置路由
 		admin.GET("/settings", services.GetSettings)

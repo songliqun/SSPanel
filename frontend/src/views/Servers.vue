@@ -196,20 +196,6 @@
                     </div>
                   </template>
 
-                  <!-- HTTP/2 -->
-                  <template v-if="ib.streamSettings.network === 'h2'">
-                    <div class="info-grid-2">
-                      <div class="info-item">
-                        <span class="info-label">Path</span>
-                        <span class="info-value mono">{{ ib.streamSettings.httpSettings?.path || '/' }}</span>
-                      </div>
-                      <div class="info-item">
-                        <span class="info-label">Host</span>
-                        <span class="info-value">{{ ib.streamSettings.httpSettings?.host?.join(', ') || '-' }}</span>
-                      </div>
-                    </div>
-                  </template>
-
                   <!-- gRPC -->
                   <template v-if="ib.streamSettings.network === 'grpc'">
                     <div class="info-grid-3">
@@ -232,24 +218,6 @@
                       <div class="info-item">
                         <span class="info-label">Permit W/o Stream</span>
                         <span class="info-value">{{ ib.streamSettings.grpcSettings?.permit_without_stream ? '是' : '否' }}</span>
-                      </div>
-                    </div>
-                  </template>
-
-                  <!-- QUIC -->
-                  <template v-if="ib.streamSettings.network === 'quic'">
-                    <div class="info-grid-3">
-                      <div class="info-item">
-                        <span class="info-label">加密</span>
-                        <span class="info-value">{{ ib.streamSettings.quicSettings?.security || 'none' }}</span>
-                      </div>
-                      <div class="info-item">
-                        <span class="info-label">Key</span>
-                        <span class="info-value mono">{{ ib.streamSettings.quicSettings?.key || '-' }}</span>
-                      </div>
-                      <div class="info-item">
-                        <span class="info-label">Header</span>
-                        <span class="info-value">{{ ib.streamSettings.quicSettings?.header?.type || 'srtp' }}</span>
                       </div>
                     </div>
                   </template>
@@ -286,28 +254,34 @@
                     </div>
                   </template>
 
-                  <!-- XHTTP -->
-                  <template v-if="ib.streamSettings.network === 'xhttp'">
+                  <!-- MKCP -->
+                  <template v-if="ib.streamSettings.network === 'mkcp' || ib.streamSettings.network === 'kcp'">
                     <div class="info-grid-3">
                       <div class="info-item">
-                        <span class="info-label">Host</span>
-                        <span class="info-value">{{ ib.streamSettings.xhttpSettings?.host || '-' }}</span>
+                        <span class="info-label">MTU</span>
+                        <span class="info-value">{{ ib.streamSettings.kcpSettings?.mtu || '-' }}</span>
                       </div>
                       <div class="info-item">
-                        <span class="info-label">Path</span>
-                        <span class="info-value mono">{{ ib.streamSettings.xhttpSettings?.path || '/' }}</span>
+                        <span class="info-label">TTI</span>
+                        <span class="info-value">{{ ib.streamSettings.kcpSettings?.tti || '-' }}</span>
                       </div>
                       <div class="info-item">
-                        <span class="info-label">Mode</span>
-                        <span class="info-value">{{ ib.streamSettings.xhttpSettings?.mode || '-' }}</span>
+                        <span class="info-label">Uplink Capacity</span>
+                        <span class="info-value">{{ ib.streamSettings.kcpSettings?.uplinkCapacity || '-' }} MBps</span>
                       </div>
                       <div class="info-item">
-                        <span class="info-label">ScrambleX</span>
-                        <span class="info-value mono">{{ ib.streamSettings.xhttpSettings?.scrambleX || '-' }}</span>
+                        <span class="info-label">Downlink Capacity</span>
+                        <span class="info-value">{{ ib.streamSettings.kcpSettings?.downlinkCapacity || '-' }} MBps</span>
                       </div>
-                      <div class="info-item" v-if="ib.streamSettings.xhttpSettings?.extra">
-                        <span class="info-label">Extra</span>
-                        <span class="info-value mono" :title="ib.streamSettings.xhttpSettings.extra">{{ ib.streamSettings.xhttpSettings.extra }}</span>
+                    </div>
+                  </template>
+
+                  <!-- Hysteria -->
+                  <template v-if="ib.streamSettings.network === 'hysteria'">
+                    <div class="info-grid-3">
+                      <div class="info-item">
+                        <span class="info-label">UDP Idle Timeout</span>
+                        <span class="info-value">{{ ib.streamSettings.hysteriaSettings?.udpIdleTimeout || '-' }}s</span>
                       </div>
                     </div>
                   </template>
@@ -672,7 +646,6 @@ async function viewNode(row: any) {
   nodeDialogVisible.value = true
   try {
     const res: any = await serverAPI.viewNode(row.id)
-    console.log('[ViewNode] Raw response:', JSON.stringify(res, null, 2))
 
     if (res.success === false) {
       throw new Error(res.error || '查询节点失败')
@@ -695,7 +668,6 @@ async function viewNode(row: any) {
     }))
     nodeResult.value = data
     await nextTick()
-    console.log('[ViewNode] After nextTick, nodeResult:', JSON.stringify(nodeResult.value, null, 2))
     ElMessage.success(data.message)
   } catch (error: any) {
     console.error('[ViewNode] Error:', error)

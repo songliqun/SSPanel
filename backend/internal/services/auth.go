@@ -115,17 +115,53 @@ func (s *AuthService) Register(c *gin.Context) {
 		return
 	}
 
+	// 默认角色为用户
+	role := "user"
+	// 第一个注册的账号且用户名为 admin 时，自动设为管理员
+	if req.Username == "admin" {
+		var total int64
+		db.Model(&models.User{}).Count(&total)
+		if total == 0 {
+			role = "admin"
+		}
+	}
+
 	user := models.User{
 		Username: req.Username,
 		Password: string(hashedPassword),
 		Email:    req.Email,
 		UUID:     generateUUID(),
-		Role:     "user",
+		Role:     role,
 		IsActive: true,
 	}
 
 	db.Create(&user)
-	c.JSON(201, gin.H{"message": "用户创建成功", "user_id": user.ID})
+
+	// 注册成功后自动生成 JWT 令牌
+	claims := &middleware.Claims{
+		UserID:   user.ID,
+		Username: user.Username,
+		Role:     user.Role,
+		RegisteredClaims: jwt.RegisteredClaims{
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(24 * time.Hour)),
+		},
+	}
+
+	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
+	tokenString, err := token.SignedString([]byte(s.JWTSecret))
+	if err != nil {
+		c.JSON(500, gin.H{"error": "生成令牌失败"})
+		return
+	}
+
+	c.JSON(201, gin.H{
+		"token": tokenString,
+		"user": gin.H{
+			"id":       user.ID,
+			"username": user.Username,
+			"role":     user.Role,
+		},
+	})
 }
 
 func (s *AuthService) GetProfile(c *gin.Context) {
@@ -238,10 +274,6 @@ func GenerateXrayConfig(nodes []models.Node) (map[string]interface{}, error) {
 				"clients":    []map[string]interface{}{},
 				"decryption": "none",
 			}
-		case "trojan":
-			inbound["settings"] = map[string]interface{}{
-				"clients": []map[string]interface{}{},
-			}
 		case "shadowsocks":
 			ssSettings := map[string]interface{}{
 				"users": []map[string]interface{}{},
@@ -250,6 +282,10 @@ func GenerateXrayConfig(nodes []models.Node) (map[string]interface{}, error) {
 				ssSettings["method"] = node.Method
 			}
 			inbound["settings"] = ssSettings
+		case "hysteria":
+			inbound["settings"] = map[string]interface{}{
+				"users": []map[string]interface{}{},
+			}
 		}
 
 		// 传输设置
@@ -290,16 +326,15 @@ func GenerateXrayConfig(nodes []models.Node) (map[string]interface{}, error) {
 			stream["wsSettings"] = wsSettings
 		}
 
-		// HTTP/2 设置
-		if node.Transport == "h2" {
-			h2Settings := map[string]interface{}{}
-			if node.Host != "" {
-				h2Settings["host"] = []string{node.Host}
+		// MKCP 设置
+		if node.Transport == "mkcp" {
+			kcpSettings := map[string]interface{}{
+				"mtu":              node.KcpMtu,
+				"tti":              node.KcpTti,
+				"uplinkCapacity":   node.KcpUplinkCapacity,
+				"downlinkCapacity": node.KcpDownlinkCapacity,
 			}
-			if node.Path != "" {
-				h2Settings["path"] = node.Path
-			}
-			stream["httpSettings"] = h2Settings
+			stream["kcpSettings"] = kcpSettings
 		}
 
 		// gRPC 设置
@@ -311,33 +346,7 @@ func GenerateXrayConfig(nodes []models.Node) (map[string]interface{}, error) {
 			if node.GrpcMultiMode {
 				grpcSettings["multiMode"] = true
 			}
-			if node.GrpcIdleTimeout > 0 {
-				grpcSettings["idle_timeout"] = node.GrpcIdleTimeout
-			}
-			if node.GrpcHealthCheck {
-				grpcSettings["health_check"] = true
-			}
-			if node.GrpcPermitWithoutStream {
-				grpcSettings["permit_without_stream"] = true
-			}
 			stream["grpcSettings"] = grpcSettings
-		}
-
-		// QUIC 设置
-		if node.Transport == "quic" {
-			quicSettings := map[string]interface{}{}
-			if node.QuicSecurity != "" {
-				quicSettings["security"] = node.QuicSecurity
-			}
-			if node.QuicKey != "" {
-				quicSettings["key"] = node.QuicKey
-			}
-			if node.QuicType != "" {
-				quicSettings["header"] = map[string]interface{}{
-					"type": node.QuicType,
-				}
-			}
-			stream["quicSettings"] = quicSettings
 		}
 
 		// HTTPUpgrade 设置
@@ -364,32 +373,23 @@ func GenerateXrayConfig(nodes []models.Node) (map[string]interface{}, error) {
 			stream["splithttpSettings"] = splitSettings
 		}
 
-		// XHTTP 设置
-		if node.Transport == "xhttp" {
-			xhttpSettings := map[string]interface{}{}
-			if node.Host != "" {
-				xhttpSettings["host"] = node.Host
+		// Hysteria 设置
+		if node.Transport == "hysteria" {
+			hysteriaSettings := map[string]interface{}{}
+			if node.HysteriaUdpIdleTimeout > 0 {
+				hysteriaSettings["udpIdleTimeout"] = node.HysteriaUdpIdleTimeout
 			}
-			if node.Path != "" {
-				xhttpSettings["path"] = node.Path
-			}
-			if node.XHTTPMode != "" {
-				xhttpSettings["mode"] = node.XHTTPMode
-			}
-			stream["xhttpSettings"] = xhttpSettings
+			stream["hysteriaSettings"] = hysteriaSettings
 		}
 
 		// TLS/REALITY 设置
-		if node.TLS || node.StreamSecurity == "tls" {
+		if node.StreamSecurity == "tls" {
 			stream["security"] = "tls"
 			tlsSettings := map[string]interface{}{
 				"alpn": []string{"h2", "http/1.1"},
 			}
 			if node.SNI != "" {
 				tlsSettings["serverName"] = node.SNI
-			}
-			if node.AllowInsecure {
-				tlsSettings["allowInsecure"] = true
 			}
 			if node.Fingerprint != "" {
 				tlsSettings["fingerprint"] = node.Fingerprint

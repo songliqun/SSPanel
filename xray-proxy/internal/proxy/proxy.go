@@ -457,12 +457,38 @@ func (s *Server) relay(clientConn net.Conn) {
 		log.Printf("[Error] 连接上游 %s 失败: %v", s.upstreamAddr, err)
 		return
 	}
-	defer upstream.Close()
 	log.Printf("[Info] 中转已建立: %s ↔ %s", clientConn.RemoteAddr(), s.upstreamAddr)
+	// 使用 channel 通知第一个结束的方向，任一方向结束后立即关闭两端
+	// 这防止了"半开连接"（一端异常关闭但未发 FIN）导致 io.Copy 永久阻塞
+	// 进而导致 wg.Wait() 永远不返回、连接计数泄漏
+	done := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Add(2)
-	go func() { defer wg.Done(); io.Copy(upstream, clientConn) }()
-	go func() { defer wg.Done(); io.Copy(clientConn, upstream) }()
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(upstream, clientConn)
+		select {
+		case done <- struct{}{}:
+		default:
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(clientConn, upstream)
+		select {
+		case done <- struct{}{}:
+		default:
+		}
+	}()
+
+	// 等待第一个方向结束
+	<-done
+	// 任一方向结束后，立即关闭两端连接，强制中断另一方向的 io.Copy
+	// （无论是 Read 阻塞还是 Write 阻塞，Close 都会使其返回错误）
+	upstream.Close()
+	clientConn.Close()
+
+	// 等待第二个方向结束（此时因连接已关闭，会很快返回）
 	wg.Wait()
 }
 

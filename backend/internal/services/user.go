@@ -193,9 +193,6 @@ func (s *UserService) BatchSetUserNodes(c *gin.Context) {
 				Email:  user.Email,
 				Enable: true,
 				Flow:   node.Flow, // 继承节点的 flow
-				Reset:  0,
-				DL:     0,
-				UL:     0,
 			}
 			tx.Create(&nu)
 		}
@@ -215,4 +212,20 @@ func (s *UserService) BatchSetUserNodes(c *gin.Context) {
 	}
 
 	c.JSON(200, gin.H{"message": "User nodes updated successfully"})
+}
+
+// ResetUserTraffic 重置用户的已用流量为 0
+func (s *UserService) ResetUserTraffic(c *gin.Context) {
+	id := c.Param("id")
+	db := database.GetDB()
+
+	var user models.User
+	if err := db.First(&user, id).Error; err != nil {
+		c.JSON(404, gin.H{"error": "User not found"})
+		return
+	}
+
+	db.Model(&models.User{}).Where("id = ?", id).Update("traffic_used", 0)
+
+	c.JSON(200, gin.H{"message": "User traffic reset successfully"})
 }
