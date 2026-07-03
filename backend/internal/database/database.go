@@ -50,9 +50,7 @@ func InitDB(dbPath string) {
 		&models.Server{},
 		&models.Node{},
 		&models.NodeUser{},
-		&models.TrafficStat{},
 		&models.TrafficSnapshot{},
-		&models.OperationLog{},
 		&models.GlobalSetting{},
 	)
 

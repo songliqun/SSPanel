@@ -4,6 +4,7 @@ import (
 	"SSPanel/internal/database"
 	"SSPanel/internal/models"
 
+	"fmt"
 	"github.com/gin-gonic/gin"
 	"time"
 )
@@ -49,22 +50,6 @@ func (s *StatsService) GetUserStats(c *gin.Context) {
 	c.JSON(200, stats)
 }
 
-func (s *StatsService) GetTrafficStats(c *gin.Context) {
-	db := database.GetDB()
-	var stats []models.TrafficStat
-	db.Order("date desc").Limit(30).Find(&stats)
-
-	c.JSON(200, stats)
-}
-
-func (s *StatsService) GetRecentLogs(c *gin.Context) {
-	db := database.GetDB()
-	var logs []models.OperationLog
-	db.Order("created_at desc").Limit(20).Find(&logs)
-
-	c.JSON(200, logs)
-}
-
 // nodeTrafficItem 单个节点的流量统计
 type nodeTrafficItem struct {
 	NodeID   uint   `json:"nodeId"`
@@ -85,7 +70,7 @@ func (s *StatsService) GetTrafficTimeline(c *gin.Context) {
 	now := time.Now()
 	since := now.Add(-24 * time.Hour)
 
-	// 查询最近24小时按1分钟聚合的流量快照
+	// 查询最近24小时的流量快照（快照已是增量值，不需要再做差值转换）
 	var snapshots []models.TrafficSnapshot
 	db.Where("timestamp >= ?", since).Order("timestamp asc").Find(&snapshots)
 
@@ -106,10 +91,11 @@ func (s *StatsService) GetTrafficTimeline(c *gin.Context) {
 		Data     []seriesPoint `json:"data"`
 	}
 
-	groupMap := make(map[string]*seriesGroup) // nodeName -> group
+	groupMap := make(map[string]*seriesGroup) // serverID+nodeName -> group
 	var groupKeys []string                     // 保持顺序
 	for _, s := range snapshots {
-		key := s.NodeName
+		// 使用 serverId + nodeName 作为 key，避免不同服务器下同名节点被错误合并
+		key := fmt.Sprintf("%d-%s", s.ServerID, s.NodeName)
 		if g, ok := groupMap[key]; !ok {
 			g = &seriesGroup{
 				NodeID:   s.NodeID,
@@ -120,27 +106,11 @@ func (s *StatsService) GetTrafficTimeline(c *gin.Context) {
 			groupMap[key] = g
 			groupKeys = append(groupKeys, key)
 		}
+		// 快照已经是增量值（每个报告周期的流量），直接作为数据点
 		groupMap[key].Data = append(groupMap[key].Data, seriesPoint{
 			Time:    s.Timestamp.Format("01-02 15:04"),
 			Traffic: s.TotalDL + s.TotalUL,
 		})
-	}
-
-	// 将累计流量转换为单位时间内的流量增量（差值），使图表有升有降
-	// 注意：从后往前计算，避免前面的值被修改后影响后续计算
-	// 如果 Xray 重启导致计数器归零，差值为负，钳位为 0
-	for _, key := range groupKeys {
-		g := groupMap[key]
-		for i := len(g.Data) - 1; i > 0; i-- {
-			delta := g.Data[i].Traffic - g.Data[i-1].Traffic
-			if delta < 0 {
-				delta = 0 // Xray 重启导致计数器归零，不显示负值
-			}
-			g.Data[i].Traffic = delta
-		}
-		if len(g.Data) > 0 {
-			g.Data[0].Traffic = 0
-		}
 	}
 
 	series := make([]gin.H, 0)
@@ -180,31 +150,25 @@ func (s *StatsService) GetServerTraffic24h(c *gin.Context) {
 		return
 	}
 
-	// 按服务器聚合24小时内的流量快照增量
-	type snapshotAgg struct {
+	// 快照已是增量值，直接求和即可得到 24 小时总流量
+	// 修复：之前使用 max-min 算法，Xray 重启后计数器归零会导致结果严重失真
+	type snapshotSum struct {
 		ServerID uint
-		MinTotal int64
-		MaxTotal int64
+		Total    int64
 	}
-	aggMap := make(map[uint]*snapshotAgg)
+	sumMap := make(map[uint]*snapshotSum)
 
 	var snapshots []models.TrafficSnapshot
 	db.Where("timestamp >= ?", since).Find(&snapshots)
 
 	for _, snap := range snapshots {
 		total := snap.TotalDL + snap.TotalUL
-		if agg, ok := aggMap[snap.ServerID]; ok {
-			if total < agg.MinTotal {
-				agg.MinTotal = total
-			}
-			if total > agg.MaxTotal {
-				agg.MaxTotal = total
-			}
+		if agg, ok := sumMap[snap.ServerID]; ok {
+			agg.Total += total
 		} else {
-			aggMap[snap.ServerID] = &snapshotAgg{
+			sumMap[snap.ServerID] = &snapshotSum{
 				ServerID: snap.ServerID,
-				MinTotal: total,
-				MaxTotal: total,
+				Total:    total,
 			}
 		}
 	}
@@ -212,12 +176,8 @@ func (s *StatsService) GetServerTraffic24h(c *gin.Context) {
 	result := make([]serverTraffic24h, 0, len(servers))
 	for _, server := range servers {
 		traffic := int64(0)
-		if agg, ok := aggMap[server.ID]; ok {
-			delta := agg.MaxTotal - agg.MinTotal
-			if delta < 0 {
-				delta = 0
-			}
-			traffic = delta
+		if agg, ok := sumMap[server.ID]; ok {
+			traffic = agg.Total
 		}
 		result = append(result, serverTraffic24h{
 			ServerID:   server.ID,
@@ -236,42 +196,58 @@ func (s *StatsService) GetNodeTraffic(c *gin.Context) {
 	var servers []models.Server
 	db.Find(&servers)
 
-	result := make([]serverTrafficGroup, 0)
+	if len(servers) == 0 {
+		c.JSON(200, []serverTrafficGroup{})
+		return
+	}
 
+	// 一次批量查询：获取所有节点的流量聚合，避免 N+1 问题
+	type nodeTrafficResult struct {
+		NodeID   uint   `json:"node_id"`
+		NodeName string `json:"node_name"`
+		ServerID uint   `json:"server_id"`
+		Total    int64  `json:"total"`
+	}
+	var results []nodeTrafficResult
+	serverIDs := make([]uint, 0, len(servers))
+	for _, s := range servers {
+		serverIDs = append(serverIDs, s.ID)
+	}
+	db.Model(&models.Node{}).
+		Select("n.id as node_id, n.name as node_name, n.server_id, COALESCE(SUM(u.traffic_used), 0) as total").
+		Joins("LEFT JOIN node_users nu ON nu.node_id = n.id").
+		Joins("LEFT JOIN users u ON u.id = nu.user_id AND u.deleted_at IS NULL").
+		Where("n.server_id IN ?", serverIDs).
+		Group("n.id").
+		Scan(&results)
+
+	// 按服务器分组
+	serverMap := make(map[uint]*serverTrafficGroup)
+	var serverOrder []uint
 	for _, server := range servers {
-		// 查询该服务器下所有节点
-		var nodes []models.Node
-		db.Where("server_id = ?", server.ID).Find(&nodes)
-
-		group := serverTrafficGroup{
+		group := &serverTrafficGroup{
 			ServerID:   server.ID,
 			ServerName: server.Name,
 			Nodes:      make([]nodeTrafficItem, 0),
 		}
+		serverMap[server.ID] = group
+		serverOrder = append(serverOrder, server.ID)
+	}
 
-		for _, node := range nodes {
-			// 通过 NodeUser 找到该节点下所有用户，聚合 User.TrafficUsed
-			var totalTraffic int64
-			type trafficResult struct {
-				Total int64
-			}
-			var res trafficResult
-			db.Model(&models.NodeUser{}).
-				Select("COALESCE(SUM(u.traffic_used), 0) as total").
-				Joins("INNER JOIN users u ON u.id = node_users.user_id AND u.deleted_at IS NULL").
-				Where("node_users.node_id = ?", node.ID).
-				Scan(&res)
-			totalTraffic = res.Total
-
-			group.Nodes = append(group.Nodes, nodeTrafficItem{
-				NodeID:   node.ID,
-				NodeName: node.Name,
-				DL:       totalTraffic, // Xray 不区分上下行，只存总流量
+	for _, r := range results {
+		if g, ok := serverMap[r.ServerID]; ok {
+			g.Nodes = append(g.Nodes, nodeTrafficItem{
+				NodeID:   r.NodeID,
+				NodeName: r.NodeName,
+				DL:       r.Total, // Xray 不区分上下行，只存总流量
 				UL:       0,
 			})
 		}
+	}
 
-		result = append(result, group)
+	result := make([]serverTrafficGroup, 0, len(serverOrder))
+	for _, sid := range serverOrder {
+		result = append(result, *serverMap[sid])
 	}
 
 	c.JSON(200, result)

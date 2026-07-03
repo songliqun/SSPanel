@@ -5,6 +5,7 @@ import (
 	"SSPanel/internal/models"
 	"fmt"
 	"log"
+	"strconv"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -78,6 +79,15 @@ func (s *ServerService) UpdateServer(c *gin.Context) {
 		"description":   req.Description,
 	})
 
+	// 服务器配置变更后刷新流量流式连接
+	if idUint, err := strconv.ParseUint(id, 10, 64); err == nil {
+		if req.IsEnabled {
+			ReconnectServer(uint(idUint))
+		} else {
+			RemoveServer(uint(idUint))
+		}
+	}
+
 	c.JSON(200, gin.H{"message": "Service updated successfully"})
 }
 
@@ -85,6 +95,11 @@ func (s *ServerService) UpdateServer(c *gin.Context) {
 func (s *ServerService) DeleteServer(c *gin.Context) {
 	id := c.Param("id")
 	db := database.GetDB()
+
+	// 删除前清理流量流式连接
+	if idUint, err := strconv.ParseUint(id, 10, 64); err == nil {
+		RemoveServer(uint(idUint))
+	}
 
 	db.Transaction(func(tx *gorm.DB) error {
 		tx.Where("server_id = ?", id).Delete(&models.Node{})
@@ -184,11 +199,11 @@ func (s *ServerService) TestServerConnection(c *gin.Context) {
 		tagToNodeInfo[tag] = nodeInfo{id: n.ID, protocol: n.Protocol}
 	}
 
-	// 把 Xray stats 中的用户按入站分组（通过 NodeUser 的 UUID 反向查找节点）
+	// 把 Xray stats 中的用户按入站分组（通过 NodeUser 的 Email 查找 stats）
 	// 同时把数据库中 NodeUser 但不在 stats 中的也加上（刚添加的用户）
-	seenUUIDs := make(map[string]bool)
+	seenEmails := make(map[string]bool)
 	for uuid, nu := range uuidToNodeUser {
-		seenUUIDs[uuid] = false // 初始为 false，后面会被 stats 中的命中标记
+		seenEmails[nu.Email] = false // 初始为 false，后面会被 stats 中的命中标记
 
 		// 找到节点对应的入站 tag
 		nodeData := tagToNodeInfo[getNodeTag(nu.NodeID, nodes)]
@@ -196,9 +211,9 @@ func (s *ServerService) TestServerConnection(c *gin.Context) {
 			continue
 		}
 
-		// 检查该 UUID 是否在 Xray stats 中存在
-		if t, ok := trafficMap[uuid]; ok {
-			seenUUIDs[uuid] = true
+		// 检查该用户的 email 是否在 Xray stats 中存在（Xray 以 email 标识用户）
+		if t, ok := trafficMap[nu.Email]; ok {
+			seenEmails[nu.Email] = true
 			// 添加到对应入站
 			for _, ib := range result.NodeInbounds {
 				if ib.Tag == getNodeTag(nu.NodeID, nodes) {
@@ -225,7 +240,7 @@ func (s *ServerService) TestServerConnection(c *gin.Context) {
 
 	// 也把不在 stats 中的数据库用户加上（刚添加，尚无流量）
 	for uuid, nu := range uuidToNodeUser {
-		if seenUUIDs[uuid] {
+		if seenEmails[nu.Email] {
 			continue
 		}
 		nodeData := tagToNodeInfo[getNodeTag(nu.NodeID, nodes)]

@@ -6,6 +6,7 @@ import (
 	"SSPanel/internal/database"
 	"SSPanel/internal/models"
 	"strconv"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -37,15 +38,49 @@ func (s *UserService) ListUsers(c *gin.Context) {
 }
 
 func (s *UserService) CreateUser(c *gin.Context) {
-	var user models.User
-	if err := c.ShouldBindJSON(&user); err != nil {
+	var req CreateUserRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(400, gin.H{"error": err.Error()})
 		return
 	}
 
 	// 自动生成 UUID
-	if user.UUID == "" {
-		user.UUID = generateUUID()
+	if req.UUID == "" {
+		req.UUID = generateUUID()
+	}
+
+	var expiresAt time.Time
+	if req.ExpiresAt != "" {
+		var err error
+		// 尝试多种日期格式
+		formats := []string{
+			"2006-01-02 15:04:05",
+			"2006-01-02",
+			time.RFC3339,
+		}
+		for _, layout := range formats {
+			t, e := time.ParseInLocation(layout, req.ExpiresAt, time.Local)
+			if e == nil {
+				expiresAt = t
+				break
+			}
+		}
+		if expiresAt.IsZero() && err != nil {
+			c.JSON(400, gin.H{"error": "invalid expiresAt format, expected YYYY-MM-DD or RFC3339"})
+			return
+		}
+	}
+
+	user := models.User{
+		Username:       req.Username,
+		Password:       req.Password,
+		Email:          req.Email,
+		UUID:           req.UUID,
+		Role:           req.Role,
+		IsActive:       req.IsActive,
+		ExpiresAt:      expiresAt,
+		TrafficLimit:   req.TrafficLimit,
+		EnableFreeNode: req.EnableFreeNode,
 	}
 
 	db := database.GetDB()
@@ -133,6 +168,19 @@ func (s *UserService) ListUserNodes(c *gin.Context) {
 	db.Preload("Node").Where("user_id = ?", id).Find(&nodeUsers)
 
 	c.JSON(200, nodeUsers)
+}
+
+// CreateUserRequest 创建用户请求体（避免直接绑定 models.User 导致 time.Time 解析失败）
+type CreateUserRequest struct {
+	Username       string  `json:"username"`
+	Password       string  `json:"password"`
+	Email          string  `json:"email"`
+	UUID           string  `json:"uuid"`
+	Role           string  `json:"role"`
+	IsActive       bool    `json:"isActive"`
+	ExpiresAt      string  `json:"expiresAt"`
+	TrafficLimit   int64   `json:"trafficLimit"`
+	EnableFreeNode bool    `json:"enableFreeNode"`
 }
 
 // UpdateUserRequest 更新用户请求体（避免直接绑定 models.User 导致 time.Time 解析失败）

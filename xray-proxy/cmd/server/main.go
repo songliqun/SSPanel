@@ -17,13 +17,15 @@ import (
 	"xray-proxy/internal/config"
 	"xray-proxy/internal/embed"
 	"xray-proxy/internal/proxy"
+	"xray-proxy/internal/traffic"
 	"xray-proxy/internal/xray"
+	"google.golang.org/grpc"
 )
 
 var (
-	configFile = flag.String("config", "", "配置文件路径（可选）")
+	configFile  = flag.String("config", "", "配置文件路径（可选）")
 	showVersion = flag.Bool("version", false, "显示版本信息")
-	dataDir    = flag.String("data-dir", "", "数据目录（xray 解压位置，默认为程序旁边的 runtime 目录）")
+	dataDir     = flag.String("data-dir", "", "数据目录（xray 解压位置，默认为程序旁边的 runtime 目录）")
 )
 
 func main() {
@@ -68,13 +70,22 @@ func main() {
 	log.Printf("[Info] xray 二进制: %s", binaryPath)
 	log.Printf("[Info] xray 配置: %s", configPath)
 
+	// 创建流量监控器（由 xray-proxy 负责差值计算，gRPC 流式推送模式）
+	trafficMonitor := traffic.NewMonitor(traffic.MonitorConfig{
+		XrayAddr: cfg.XrayAPIAddr(),
+		APIKey:   cfg.APIKey,
+		Interval: 5 * time.Second,
+	})
+
 	// 创建 xray 管理器
 	xrayMgr := xray.New(binaryPath, configPath, cfg.XrayAPIPort)
 	xrayMgr.OnStatusChanged = func(running bool) {
 		if running {
 			log.Println("[Info] xray 状态: 运行中")
+			trafficMonitor.OnXrayStatusChanged(true)
 		} else {
 			log.Println("[Warn] xray 状态: 已停止")
+			trafficMonitor.OnXrayStatusChanged(false)
 		}
 	}
 
@@ -89,14 +100,24 @@ func main() {
 	if err := xrayMgr.WaitAPIReady(30 * time.Second); err != nil {
 		log.Fatalf("[Fatal] xray API 端口就绪超时: %v", err)
 	}
+
+	// 启动流量监控（在代理之前，确保监控在 Xray 就绪后开始）
+	trafficMonitor.Start()
+	trafficMonitor.OnXrayStatusChanged(true)
+
 	log.Println("[Info] xray 已就绪，启动代理...")
 
-	// 创建并启动统一代理服务器（gRPC 中转 + HTTP 管理）
+	// 创建流量流式 gRPC 服务器（复用 10086 端口，通过方法名路由）
+	trafficGRPC := grpc.NewServer()
+	traffic.RegisterTrafficServiceServer(trafficGRPC, trafficMonitor)
+
+	// 创建并启动统一代理服务器（gRPC 中转 + HTTP 管理 + 流量流式服务）
 	srv := proxy.New(proxy.ServerConfig{
 		ListenAddr:   cfg.Listen,
 		UpstreamAddr: cfg.XrayAPIAddr(),
 		APIKey:       cfg.APIKey,
 		XrayMgr:      xrayMgr,
+		TrafficServer: trafficGRPC,
 	})
 
 	if err := srv.Start(); err != nil {
@@ -105,9 +126,10 @@ func main() {
 
 	log.Println("[Info] ========================================")
 	log.Println("[Info] xray-proxy 已完全启动")
-	log.Printf("[Info] 统一端口: %s", cfg.Listen)
+	log.Printf("[Info] 统一端口: %s (gRPC 代理 + HTTP 管理 + 流量流式服务)", cfg.Listen)
 	log.Printf("[Info]   gRPC 代理:  需认证连接 (API Key: %s)", cfg.APIKey)
 	log.Printf("[Info]   HTTP 管理:  http://<addr>:<port>/status (Header: X-API-Key)")
+	log.Printf("[Info]   流量流式服务: 同端口 (gRPC StreamTraffic, Panel 侧连接此端口)")
 	log.Printf("[Info]   xray API:  %s", cfg.XrayAPIAddr())
 	log.Println("[Info] ========================================")
 
@@ -118,6 +140,7 @@ func main() {
 	log.Printf("[Info] 收到信号 %s，正在关闭...", sig)
 
 	// 优雅关闭
+	trafficMonitor.Stop()
 	srv.Stop()
 	xrayMgr.Stop()
 	xrayMgr.Wait()

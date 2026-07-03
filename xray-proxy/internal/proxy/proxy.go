@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"xray-proxy/internal/xray"
+
+	"google.golang.org/grpc"
 )
 
 // ============================================================
@@ -58,6 +60,7 @@ type Server struct {
 	maxConnections int
 	xrayMgr        *xray.Manager
 	startTime      time.Time
+	trafficServer  *grpc.Server
 }
 
 type ServerConfig struct {
@@ -66,6 +69,7 @@ type ServerConfig struct {
 	APIKey         string
 	MaxConnections int
 	XrayMgr        *xray.Manager
+	TrafficServer  *grpc.Server
 }
 
 func New(cfg ServerConfig) *Server {
@@ -77,6 +81,7 @@ func New(cfg ServerConfig) *Server {
 		maxConnections: cfg.MaxConnections,
 		xrayMgr:        cfg.XrayMgr,
 		startTime:      time.Now(),
+		trafficServer:  cfg.TrafficServer,
 	}
 }
 
@@ -165,7 +170,7 @@ func (s *Server) authAndDispatch(raw net.Conn) {
 	response = bytes.TrimSpace(response)
 	response = bytes.TrimRight(response, string(byte(0)))
 	parts := bytes.SplitN(response, []byte(" "), 2)
-	if len(parts) < 2 || !bytes.Equal(parts[0], []byte("OK")) {
+	if len(parts) < 2 || (!bytes.Equal(parts[0], []byte("OK")) && !isTrafficPrefix(parts[0])) {
 		log.Printf("[Warn] 认证响应格式错误 %s: %s", raw.RemoteAddr(), response)
 		return
 	}
@@ -176,9 +181,22 @@ func (s *Server) authAndDispatch(raw net.Conn) {
 
 	log.Printf("[Info] gRPC 连接已认证: %s", raw.RemoteAddr())
 
-	// 使用 bufioReaderConn 包装，确保 ReadBytes 预读的 gRPC 数据不会丢失
+	// 使用 bufioReaderConn 包装，确保预读的 gRPC 数据不会丢失
 	wrapped := &bufioReaderConn{Conn: raw, Reader: reader}
+
+	// 根据认证前缀区分：TRAFFIC → 流量流式服务，OK → 中继到 Xray
+	if isTrafficPrefix(parts[0]) {
+		log.Printf("[Info] 流量流式服务连接: %s", raw.RemoteAddr())
+		s.handleTrafficStream(wrapped)
+		return
+	}
+
 	s.relay(wrapped)
+}
+
+// isTrafficPrefix 判断认证标识是否为流量流式服务
+func isTrafficPrefix(token []byte) bool {
+	return bytes.Equal(token, []byte("TRAFFIC"))
 }
 
 // dispatch 保留旧接口以兼容测试代码（仅内部 HTTP 管理请求使用）
@@ -499,9 +517,66 @@ func (s *Server) decConn() {
 }
 
 // ============================================================
+// 流量流式服务处理（通过认证标识区分）
+// ============================================================
+
+// singleConnListener 将单个 net.Conn 包装为 net.Listener
+// 用于替代 gRPC v1.81+ 中已移除的 ServeConn 方法
+//
+// 关键设计：Accept() 在返回第一个连接后阻塞等待，而不是立即返回 net.ErrClosed。
+// 因为 grpc.Server.Serve() 看到 net.ErrClosed 后会调用 server.Stop()，
+// 关闭所有已接受的连接（包括正在处理的第一个连接），导致客户端收到 EOF。
+type singleConnListener struct {
+	conn net.Conn
+	addr net.Addr
+	done chan struct{}
+	once sync.Once
+}
+
+func (l *singleConnListener) Accept() (net.Conn, error) {
+	// 第一次调用返回连接，之后阻塞直到 Close() 被调用
+	if l.conn != nil {
+		c := l.conn
+		l.conn = nil
+		return c, nil
+	}
+	<-l.done
+	return nil, net.ErrClosed
+}
+
+func (l *singleConnListener) Close() error {
+	// 只解除 Accept() 的阻塞，不关闭底层连接（由 authAndDispatch 的 defer 负责）
+	l.once.Do(func() { close(l.done) })
+	return nil
+}
+
+func (l *singleConnListener) Addr() net.Addr {
+	return l.addr
+}
+
+// handleTrafficStream 处理流量流式 gRPC 连接
+// 使用单连接 Listener 模式（Serve 阻塞直到连接关闭，确保 gRPC 握手有足够时间完成）
+func (s *Server) handleTrafficStream(conn net.Conn) {
+	if s.trafficServer == nil {
+		log.Printf("[Warn] 流量服务未启动，拒绝连接: %s", conn.RemoteAddr())
+		conn.Close()
+		return
+	}
+	// 单连接模式：为每个连接创建独立 listener，Serve 在该连接关闭后自动返回
+	// ⚠️ 必须同步调用 Serve（不能在 goroutine 中），否则 authAndDispatch 返回后
+	// 会触发 defer raw.Close()，在 gRPC 握手完成前就关闭连接，导致 EOF 错误
+	// ⚠️ 必须在 Accept() 之前保存地址，否则 singleConnListener.Addr() 可能返回 nil
+	lis := &singleConnListener{conn: conn, addr: conn.LocalAddr()}
+	startTime := time.Now()
+	log.Printf("[Info] 流量流式服务开始 gRPC 握手: %s", conn.RemoteAddr())
+	_ = s.trafficServer.Serve(lis)
+	log.Printf("[Info] 流量流式服务 gRPC 握手完成/连接关闭: %s (耗时 %v)", conn.RemoteAddr(), time.Since(startTime))
+}
+// ============================================================
 // 客户端辅助
 // ============================================================
 
+// NewAuthDialFunc 创建认证拨号函数（无挑战模式，直接发送 "OK <key>"）
 func NewAuthDialFunc(apiKey string) func(ctx context.Context, addr string) (net.Conn, error) {
 	return func(ctx context.Context, addr string) (net.Conn, error) {
 		deadline, _ := ctx.Deadline()
@@ -516,9 +591,11 @@ func NewAuthDialFunc(apiKey string) func(ctx context.Context, addr string) (net.
 		if err != nil {
 			return nil, fmt.Errorf("连接失败: %w", err)
 		}
-		if err := AuthHandshakeClient(conn, apiKey); err != nil {
+		// 直接发送认证响应（无挑战模式），不等待服务端挑战
+		response := fmt.Sprintf("OK %s", apiKey)
+		if _, err := conn.Write([]byte(response)); err != nil {
 			conn.Close()
-			return nil, err
+			return nil, fmt.Errorf("发送认证响应失败: %w", err)
 		}
 		return conn, nil
 	}
@@ -540,6 +617,7 @@ func AuthHandshakeClient(conn net.Conn, apiKey string) error {
 	return nil
 }
 
+// DialWithAuth 直连认证拨号（无挑战模式，直接发送 "OK <key>"）
 func DialWithAuth(addr, apiKey string, timeout time.Duration) (net.Conn, error) {
 	if timeout == 0 {
 		timeout = 10 * time.Second
@@ -548,9 +626,11 @@ func DialWithAuth(addr, apiKey string, timeout time.Duration) (net.Conn, error) 
 	if err != nil {
 		return nil, err
 	}
-	if err := AuthHandshakeClient(conn, apiKey); err != nil {
+	// 直接发送认证响应（无挑战模式）
+	response := fmt.Sprintf("OK %s", apiKey)
+	if _, err := conn.Write([]byte(response)); err != nil {
 		conn.Close()
-		return nil, err
+		return nil, fmt.Errorf("发送认证响应失败: %w", err)
 	}
 	return conn, nil
 }

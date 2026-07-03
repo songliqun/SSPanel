@@ -192,7 +192,8 @@ type NodeInboundInfo struct {
 
 // NodeUserInfo 节点用户信息 (用于添加/修改用户)
 type NodeUserInfo struct {
-	Email     string
+	Email     string // Xray User.Email（用于 stats 标识和 RemoveUser）
+	ID        string // 协议账号凭证（VMess/VLESS 的 UUID，SS 的密码等）
 	Flow      string
 	Protocol  string
 	UserLevel uint32
@@ -589,7 +590,7 @@ func (c *XrayAPIClient) AlterInboundAddUser(inboundTag string, info NodeUserInfo
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(c.timeout)*time.Second)
 	defer cancel()
 
-	account := buildUserAccount(info.Protocol, info.Email, info.Flow)
+	account := buildUserAccount(info.Protocol, info.ID, info.Flow)
 
 	user := &protocol.User{
 		Level:   info.UserLevel,
@@ -633,38 +634,38 @@ func (c *XrayAPIClient) AlterInboundRemoveUser(inboundTag string, email string) 
 	return nil
 }
 
-func buildUserAccount(protocol, email, flow string) *serial.TypedMessage {
+func buildUserAccount(protocol, accountId, flow string) *serial.TypedMessage {
 	switch protocol {
 	case "vmess":
 		return serial.ToTypedMessage(&vmess.Account{
-			Id: email,
+			Id: accountId,
 		})
 	case "vless":
 		return serial.ToTypedMessage(&vless.Account{
-			Id:         email,
+			Id:         accountId,
 			Flow:       flow,
 			Encryption: "none",
 		})
 	case "shadowsocks":
 		return serial.ToTypedMessage(&shadowsocks.Account{
-			Password:   email,
+			Password:   accountId,
 			CipherType: shadowsocks.CipherType_AES_256_GCM,
 		})
 	case "shadowsocks_2022":
 		return serial.ToTypedMessage(&shadowsocks2022.Account{
-			Key: email,
+			Key: accountId,
 		})
 	case "hysteria":
 		return serial.ToTypedMessage(&hysteriaAccount.Account{
-			Auth: email,
+			Auth: accountId,
 		})
 	case "trojan":
 		return serial.ToTypedMessage(&trojan.Account{
-			Password: email,
+			Password: accountId,
 		})
 	default:
 		return serial.ToTypedMessage(&vless.Account{
-			Id:         email,
+			Id:         accountId,
 			Flow:       flow,
 			Encryption: "none",
 		})

@@ -84,7 +84,7 @@
           <p><b>排查建议：</b></p>
           <ul style="margin: 8px 0 0 20px; line-height: 1.8;">
             <li>确认远程服务器上 Xray 正在运行</li>
-            <li>确认 Xray 配置中启用了 API 功能，且 API 端口为 {{ nodeResult?.serverPort || 10085 }}</li>
+            <li>确认 Xray 配置中启用了 API 功能，且 API 端口为 {{ nodeResult?.serverPort || 10086 }}</li>
             <li>检查防火墙是否允许该端口的入站连接</li>
             <li>确认 API 地址和端口配置正确</li>
           </ul>
@@ -561,7 +561,7 @@ const currentNodeRow = ref<any>(null)
 const form = reactive({
   name: '',
   host: '',
-  xrayApiPort: 10085,
+  xrayApiPort: 10086,
   xrayApiKey: '',
   description: '',
   isEnabled: true,
@@ -596,7 +596,7 @@ function generateApiKey() {
 
 function showAddDialog() {
   isEdit.value = false
-  Object.assign(form, { name: '', host: '', xrayApiPort: 10085, xrayApiKey: '', description: '', isEnabled: true })
+  Object.assign(form, { name: '', host: '', xrayApiPort: 10086, xrayApiKey: '', description: '', isEnabled: true })
   dialogVisible.value = true
 }
 
@@ -606,7 +606,7 @@ function showEditDialog(row: any) {
   Object.assign(form, {
     name: row.name,
     host: row.host,
-    xrayApiPort: row.xrayApiPort || 10085,
+    xrayApiPort: row.xrayApiPort || 10086,
     xrayApiKey: row.xrayApiKey || '',
     description: row.description || '',
     isEnabled: row.isEnabled,
@@ -656,7 +656,7 @@ async function viewNode(row: any) {
       message: res.message || '查询成功',
       serverName: srv.name || '',
       serverHost: srv.host || srv.Host || '',
-      serverPort: srv.xrayApiPort || srv.XrayAPIPort || 10085,
+      serverPort: srv.xrayApiPort || srv.XrayAPIPort || 10086,
       serverOnline: srv.isOnline ?? srv.IsOnline ?? true,
       latencyMs: res.latencyMs !== undefined ? res.latencyMs : undefined,
       timestamp: res.timestamp || undefined,
@@ -680,7 +680,7 @@ async function viewNode(row: any) {
     nodeResult.value = JSON.parse(JSON.stringify({
       serverName: srv.name || '',
       serverHost: srv.host || '',
-      serverPort: srv.xrayApiPort || srv.XrayAPIPort || 10085,
+      serverPort: srv.xrayApiPort || srv.XrayAPIPort || 10086,
     }))
   } finally {
     nodeLoading.value = false

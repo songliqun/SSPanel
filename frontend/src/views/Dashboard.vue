@@ -117,6 +117,7 @@ const serverStatus = ref<ServerStatus[]>([])
 const chartRef = ref<HTMLDivElement | null>(null)
 const chartDataLoaded = ref(false)
 let chartInstance: echarts.ECharts | null = null
+let refreshTimer: ReturnType<typeof setInterval> | null = null
 
 interface TimelinePoint {
   time: string
@@ -130,27 +131,70 @@ interface TimelineSeries {
   data: TimelinePoint[]
 }
 
+async function loadTrafficTimeline() {
+  try {
+    const timelineData = await statsAPI.getTrafficTimeline()
+    const series = (timelineData as any)?.series || []
+    const hasData = series.some((s: TimelineSeries) => s.data && s.data.length > 0)
+    if (hasData) {
+      chartDataLoaded.value = true
+      nextTick(() => {
+        if (chartRef.value && !chartInstance) {
+          chartInstance = echarts.init(chartRef.value)
+        }
+        renderChart(series)
+      })
+    }
+  } catch (error) {
+    console.error('Failed to load traffic timeline:', error)
+  }
+}
+
+// 降采样：当数据点过多时，按时间窗口聚合（求和），减少渲染压力
+// 使用求和而非最大值，确保每个时间桶内的流量总量准确
+function downsampleData(data: TimelinePoint[], maxPoints: number): TimelinePoint[] {
+  if (data.length <= maxPoints) return data
+  const bucketSize = Math.ceil(data.length / maxPoints)
+  const result: TimelinePoint[] = []
+  for (let i = 0; i < data.length; i += bucketSize) {
+    let sumTraffic = 0
+    let time = data[i].time
+    for (let j = i; j < Math.min(i + bucketSize, data.length); j++) {
+      sumTraffic += data[j].traffic
+    }
+    result.push({ time, traffic: sumTraffic })
+  }
+  return result
+}
+
 function renderChart(seriesList: TimelineSeries[]) {
   if (!chartInstance) return
 
   const colorPalette = ['#5470c6', '#91cc75', '#fac858', '#ee6666', '#73c0de', '#3ba272', '#fc8452', '#9a60b4']
 
-  // 收集所有时间点并排序去重
-  const timeSet = new Set<string>()
-  seriesList.forEach(s => s.data.forEach(p => timeSet.add(p.time)))
-  const times = Array.from(timeSet).sort()
+  // 收集所有原始时间点（格式：MM-DD HH:MM）
+  const rawTimeSet = new Set<string>()
+  seriesList.forEach(s => s.data.forEach(p => rawTimeSet.add(p.time)))
+  const rawTimes = Array.from(rawTimeSet).sort()
 
-  if (times.length === 0) {
+  if (rawTimes.length === 0) {
     chartInstance.clear()
     return
   }
 
+  // 使用稀疏时间轴（只包含有数据的时间点），避免生成 1440 个密集点
+  const times = rawTimes
+
+  // 单条曲线最多 500 个点，超出时降采样（后端快照缓冲后数据量已大幅减少）
+  const maxPoints = 500
+
   const series: EChartsOption['series'] = []
   seriesList.forEach((s, idx) => {
     const color = colorPalette[idx % colorPalette.length]
-    // 按时间对齐数据
-    const dataMap = new Map(s.data.map(p => [p.time, p.traffic]))
-    const data = times.map(t => dataMap.get(t) ?? 0)
+    // 降采样后按稀疏时间轴对齐数据，缺失点显示 0
+    const sampled = downsampleData(s.data, maxPoints)
+    const sampledMap = new Map(sampled.map(p => [p.time, p.traffic]))
+    const data = times.map(ts => sampledMap.get(ts) ?? 0)
 
     series.push({
       name: `${s.server} - ${s.nodeName}`,
@@ -174,7 +218,7 @@ function renderChart(seriesList: TimelineSeries[]) {
         if (!Array.isArray(params)) return ''
         let tip = `<b>${params[0].axisValue}</b><br/>`
         params.forEach((p: any) => {
-          if (p.value !== null && p.value !== undefined) {
+          if (p.value !== null && p.value !== undefined && p.value > 0) {
             tip += `${p.marker} ${p.seriesName}: ${formatTraffic(p.value)}<br/>`
           }
         })
@@ -197,8 +241,9 @@ function renderChart(seriesList: TimelineSeries[]) {
       data: times,
       boundaryGap: false,
       axisLabel: {
-        interval: Math.floor(times.length / 12),
-        rotate: 30,
+        // 根据时间点数量动态调整标签间隔
+        interval: times.length > 60 ? Math.floor(times.length / 12) : times.length > 20 ? 3 : 1,
+        rotate: times.length > 30 ? 30 : 0,
         formatter: (val: string) => val,
       },
     },
@@ -260,23 +305,10 @@ onMounted(async () => {
   }
 
   // 加载流量时间线数据
-  try {
-    const timelineData = await statsAPI.getTrafficTimeline()
-    const series = (timelineData as any)?.series || []
-    // 检查是否有实际数据点
-    const hasData = series.some((s: TimelineSeries) => s.data && s.data.length > 0)
-    if (hasData) {
-      chartDataLoaded.value = true
-      nextTick(() => {
-        if (chartRef.value && !chartInstance) {
-          chartInstance = echarts.init(chartRef.value)
-        }
-        renderChart(series)
-      })
-    }
-  } catch (error) {
-    console.error('Failed to load traffic timeline:', error)
-  }
+  await loadTrafficTimeline()
+
+  // 每 30 秒自动刷新流量图表数据
+  refreshTimer = setInterval(loadTrafficTimeline, 30000)
 
   // 响应式窗口大小变化
   const handleResize = () => chartInstance?.resize()
@@ -284,6 +316,10 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  if (refreshTimer) {
+    clearInterval(refreshTimer)
+    refreshTimer = null
+  }
   window.removeEventListener('resize', () => chartInstance?.resize())
   chartInstance?.dispose()
 })

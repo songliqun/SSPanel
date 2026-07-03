@@ -37,11 +37,11 @@ type Config struct {
 // LoadDefault 加载默认配置（仅使用环境变量）
 func LoadDefault() (*Config, error) {
 	return &Config{
-		Listen:       getEnv("XRAY_PROXY_LISTEN", DefaultListen),
-		XrayBinary:   getEnv("XRAY_BINARY", ""),
-		XrayConfig:   getEnv("XRAY_CONFIG", ""),
-		XrayAPIPort:  getEnvInt("XRAY_API_PORT", DefaultXrayAPIPort),
-		APIKey:       getEnv("XRAY_API_KEY", DefaultAPIKey),
+		Listen:      getEnv("XRAY_PROXY_LISTEN", DefaultListen),
+		XrayBinary:  getEnv("XRAY_BINARY", ""),
+		XrayConfig:  getEnv("XRAY_CONFIG", ""),
+		XrayAPIPort: getEnvInt("XRAY_API_PORT", DefaultXrayAPIPort),
+		APIKey:      getEnv("XRAY_API_KEY", DefaultAPIKey),
 	}, nil
 }
 

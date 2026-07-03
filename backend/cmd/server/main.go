@@ -37,6 +37,10 @@ func main() {
 	services.InitConnectionPool()
 	defer services.StopConnectionPool()
 
+	// 初始化流量流式管理器（连接到 xray-proxy 的流量 gRPC 服务）
+	services.InitTrafficStreams()
+	defer services.StopTrafficStreams()
+
 	// 初始化服务
 	authService := services.NewAuthServiceWithSecret(cfg.JWTSecret)
 
@@ -174,6 +178,8 @@ func setupRouter(cfg *config.Config, authService *services.AuthService) *gin.Eng
 	r.GET("/sub/:token", subscriptionService.GetSubscriptionByToken)
 	r.GET("/api/v1/subscription/template-check", subscriptionService.CheckSubscriptionTemplate)
 
+	// 流量上报路由已移除 - 改为 xray-proxy 通过 gRPC 流式推送流量增量
+
 	// 需要认证的路由（普通用户只能访问个人相关接口）
 	authenticated := r.Group("/api/v1")
 	authenticated.Use(middleware.AuthMiddleware(cfg.JWTSecret))
@@ -239,8 +245,6 @@ func setupRouter(cfg *config.Config, authService *services.AuthService) *gin.Eng
 		statsSvc := services.NewStatsService()
 		admin.GET("/stats/overview", statsSvc.GetOverview)
 		admin.GET("/stats/users", statsSvc.GetUserStats)
-		admin.GET("/stats/traffic", statsSvc.GetTrafficStats)
-		admin.GET("/stats/logs", statsSvc.GetRecentLogs)
 		admin.GET("/stats/node-traffic", statsSvc.GetNodeTraffic)
 		admin.GET("/stats/traffic-timeline", statsSvc.GetTrafficTimeline)
 		admin.GET("/stats/server-traffic-24h", statsSvc.GetServerTraffic24h)

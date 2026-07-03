@@ -138,30 +138,6 @@ type NodeUser struct {
 	User *User `gorm:"foreignKey:UserID" json:"user,omitempty"`
 }
 
-// TrafficStat 流量统计模型
-type TrafficStat struct {
-	ID        uint      `gorm:"primaryKey" json:"id"`
-	NodeID    uint      `gorm:"index" json:"nodeId"`
-	UserID    uint      `gorm:"index" json:"userId"`
-	Date      string    `gorm:"size:10" json:"date"`
-	DL        int64     `gorm:"default:0" json:"dl"`
-	UL        int64     `gorm:"default:0" json:"ul"`
-	CreatedAt time.Time `json:"createdAt"`
-	UpdatedAt time.Time `json:"updatedAt"`
-}
-
-// OperationLog 操作日志模型
-type OperationLog struct {
-	ID        uint      `gorm:"primaryKey" json:"id"`
-	UserID    uint      `json:"userId"`
-	Username  string    `gorm:"size:50" json:"username"`
-	Action    string    `gorm:"size:50" json:"action"`
-	Target    string    `gorm:"size:100" json:"target"`
-	Details   string    `gorm:"type:text" json:"details"`
-	IP        string    `gorm:"size:50" json:"ip"`
-	CreatedAt time.Time `json:"createdAt"`
-}
-
 // GlobalSetting 全局配置表
 type GlobalSetting struct {
 	ID        uint      `gorm:"primaryKey" json:"id"`
