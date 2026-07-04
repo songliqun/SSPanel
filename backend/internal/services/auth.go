@@ -90,7 +90,6 @@ func (s *AuthService) Register(c *gin.Context) {
 	var req struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
-		Email    string `json:"email"`
 	}
 
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -129,7 +128,6 @@ func (s *AuthService) Register(c *gin.Context) {
 	user := models.User{
 		Username: req.Username,
 		Password: string(hashedPassword),
-		Email:    req.Email,
 		UUID:     generateUUID(),
 		Role:     role,
 		IsActive: true,
@@ -177,7 +175,7 @@ func (s *AuthService) GetProfile(c *gin.Context) {
 func (s *AuthService) UpdateProfile(c *gin.Context) {
 	userID, _ := c.Get("user_id")
 	var req struct {
-		Email string `json:"email"`
+		UUID string `json:"uuid"`
 	}
 
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -186,7 +184,13 @@ func (s *AuthService) UpdateProfile(c *gin.Context) {
 	}
 
 	db := database.GetDB()
-	db.Model(&models.User{}).Where("id = ?", userID).Update("email", req.Email)
+	updates := map[string]interface{}{}
+	if req.UUID != "" {
+		updates["uuid"] = req.UUID
+	}
+	if len(updates) > 0 {
+		db.Model(&models.User{}).Where("id = ?", userID).Updates(updates)
+	}
 
 	c.JSON(200, gin.H{"message": "资料更新成功"})
 }

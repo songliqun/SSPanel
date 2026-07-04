@@ -65,6 +65,7 @@ func (x *StreamTrafficRequest) GetApiKey() string {
 	return ""
 }
 
+// 流量报告（服务器推送）
 type TrafficReport struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Deltas        []*TrafficDelta        `protobuf:"bytes,1,rep,name=deltas,proto3" json:"deltas,omitempty"`
@@ -117,13 +118,14 @@ func (x *TrafficReport) GetTimestamp() int64 {
 	return 0
 }
 
+// 流量增量（按 inbound 维度推送）
 type TrafficDelta struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Email         string                 `protobuf:"bytes,1,opt,name=email,proto3" json:"email,omitempty"`
-	InboundTag    string                 `protobuf:"bytes,2,opt,name=inbound_tag,json=inboundTag,proto3" json:"inbound_tag,omitempty"`
-	Delta         int64                  `protobuf:"varint,3,opt,name=delta,proto3" json:"delta,omitempty"`
-	DeltaUp       int64                  `protobuf:"varint,4,opt,name=delta_up,json=deltaUp,proto3" json:"delta_up,omitempty"`
-	DeltaDown     int64                  `protobuf:"varint,5,opt,name=delta_down,json=deltaDown,proto3" json:"delta_down,omitempty"`
+	UserUuid      string                 `protobuf:"bytes,1,opt,name=user_uuid,json=userUuid,proto3" json:"user_uuid,omitempty"`       // 用户 UUID（写入 Xray User.Email 字段用于流量统计）
+	InboundTag    string                 `protobuf:"bytes,2,opt,name=inbound_tag,json=inboundTag,proto3" json:"inbound_tag,omitempty"` // 入站 tag（对应节点名称，用于节点级快照）
+	Delta         int64                  `protobuf:"varint,3,opt,name=delta,proto3" json:"delta,omitempty"`                            // 总流量增量（up+down）
+	DeltaUp       int64                  `protobuf:"varint,4,opt,name=delta_up,json=deltaUp,proto3" json:"delta_up,omitempty"`         // 上行增量
+	DeltaDown     int64                  `protobuf:"varint,5,opt,name=delta_down,json=deltaDown,proto3" json:"delta_down,omitempty"`   // 下行增量
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -158,9 +160,9 @@ func (*TrafficDelta) Descriptor() ([]byte, []int) {
 	return file_internal_traffic_traffic_proto_rawDescGZIP(), []int{2}
 }
 
-func (x *TrafficDelta) GetEmail() string {
+func (x *TrafficDelta) GetUserUuid() string {
 	if x != nil {
-		return x.Email
+		return x.UserUuid
 	}
 	return ""
 }
@@ -202,9 +204,9 @@ const file_internal_traffic_traffic_proto_rawDesc = "" +
 	"\aapi_key\x18\x01 \x01(\tR\x06apiKey\"\\\n" +
 	"\rTrafficReport\x12-\n" +
 	"\x06deltas\x18\x01 \x03(\v2\x15.traffic.TrafficDeltaR\x06deltas\x12\x1c\n" +
-	"\ttimestamp\x18\x02 \x01(\x03R\ttimestamp\"\x95\x01\n" +
-	"\fTrafficDelta\x12\x14\n" +
-	"\x05email\x18\x01 \x01(\tR\x05email\x12\x1f\n" +
+	"\ttimestamp\x18\x02 \x01(\x03R\ttimestamp\"\x9c\x01\n" +
+	"\fTrafficDelta\x12\x1b\n" +
+	"\tuser_uuid\x18\x01 \x01(\tR\buserUuid\x12\x1f\n" +
 	"\vinbound_tag\x18\x02 \x01(\tR\n" +
 	"inboundTag\x12\x14\n" +
 	"\x05delta\x18\x03 \x01(\x03R\x05delta\x12\x19\n" +
@@ -212,7 +214,7 @@ const file_internal_traffic_traffic_proto_rawDesc = "" +
 	"\n" +
 	"delta_down\x18\x05 \x01(\x03R\tdeltaDown2Z\n" +
 	"\x0eTrafficService\x12H\n" +
-	"\rStreamTraffic\x12\x1d.traffic.StreamTrafficRequest\x1a\x16.traffic.TrafficReport0\x01B\x1dZ\x1bSSPanel/internal/trafficmsgb\x06proto3"
+	"\rStreamTraffic\x12\x1d.traffic.StreamTrafficRequest\x1a\x16.traffic.TrafficReport0\x01B(Z&SSPanel/internal/trafficmsg;trafficmsgb\x06proto3"
 
 var (
 	file_internal_traffic_traffic_proto_rawDescOnce sync.Once

@@ -163,7 +163,7 @@ func (s *ServerService) TestServerConnection(c *gin.Context) {
 	allTraffic, _ := client.GetAllUserTraffic(false)
 	trafficMap := make(map[string]*UserTraffic)
 	for _, t := range allTraffic {
-		trafficMap[t.Email] = t
+		trafficMap[t.UserUUID] = t
 	}
 
 	// 查询该服务器下所有节点的 NodeUser，建立 UUID -> NodeUser 映射
@@ -199,11 +199,11 @@ func (s *ServerService) TestServerConnection(c *gin.Context) {
 		tagToNodeInfo[tag] = nodeInfo{id: n.ID, protocol: n.Protocol}
 	}
 
-	// 把 Xray stats 中的用户按入站分组（通过 NodeUser 的 Email 查找 stats）
+	// 把 Xray stats 中的用户按入站分组（通过 NodeUser 的 UUID 查找 stats）
 	// 同时把数据库中 NodeUser 但不在 stats 中的也加上（刚添加的用户）
-	seenEmails := make(map[string]bool)
+	seenUUIDs := make(map[string]bool)
 	for uuid, nu := range uuidToNodeUser {
-		seenEmails[nu.Email] = false // 初始为 false，后面会被 stats 中的命中标记
+		seenUUIDs[uuid] = false // 初始为 false，后面会被 stats 中的命中标记
 
 		// 找到节点对应的入站 tag
 		nodeData := tagToNodeInfo[getNodeTag(nu.NodeID, nodes)]
@@ -211,9 +211,9 @@ func (s *ServerService) TestServerConnection(c *gin.Context) {
 			continue
 		}
 
-		// 检查该用户的 email 是否在 Xray stats 中存在（Xray 以 email 标识用户）
-		if t, ok := trafficMap[nu.Email]; ok {
-			seenEmails[nu.Email] = true
+		// 检查该用户的 UUID 是否在 Xray stats 中存在（Xray User.Email 即用户 UUID）
+		if t, ok := trafficMap[nu.UUID]; ok {
+			seenUUIDs[uuid] = true
 			// 添加到对应入站
 			for _, ib := range result.NodeInbounds {
 				if ib.Tag == getNodeTag(nu.NodeID, nodes) {
@@ -221,11 +221,11 @@ func (s *ServerService) TestServerConnection(c *gin.Context) {
 						ib.Settings = &InboundSettings{}
 					}
 					ci := ClientInfo{
-						ID:    uuid,
-						Email: nu.Email,
-						Flow:  nu.Flow,
-						Up:    t.Up,
-						Down:  t.Down,
+						UserUUID: uuid,
+						ID:       uuid,
+						Flow:     nu.Flow,
+						Up:       t.Up,
+						Down:     t.Down,
 					}
 					if nodeData.protocol == "shadowsocks" {
 						ib.Settings.Users = append(ib.Settings.Users, ci)
@@ -240,7 +240,7 @@ func (s *ServerService) TestServerConnection(c *gin.Context) {
 
 	// 也把不在 stats 中的数据库用户加上（刚添加，尚无流量）
 	for uuid, nu := range uuidToNodeUser {
-		if seenEmails[nu.Email] {
+		if seenUUIDs[uuid] {
 			continue
 		}
 		nodeData := tagToNodeInfo[getNodeTag(nu.NodeID, nodes)]
@@ -253,9 +253,9 @@ func (s *ServerService) TestServerConnection(c *gin.Context) {
 					ib.Settings = &InboundSettings{}
 				}
 				ci := ClientInfo{
-					ID:    uuid,
-					Email: nu.Email,
-					Flow:  nu.Flow,
+					UserUUID: uuid,
+					ID:       uuid,
+					Flow:     nu.Flow,
 				}
 				if nodeData.protocol == "shadowsocks" {
 					ib.Settings.Users = append(ib.Settings.Users, ci)

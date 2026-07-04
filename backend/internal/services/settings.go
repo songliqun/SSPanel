@@ -21,7 +21,7 @@ func templateHasFreeURLPlaceholder() bool {
 	return strings.Contains(string(data), "{{free_url}}")
 }
 
-// getSetting 从数据库获取单个设置值
+// getSetting 从数据库获取单个设置值（不存在时返回空字符串）
 func getSetting(key string) string {
 	db := database.GetDB()
 	var setting models.GlobalSetting
@@ -31,7 +31,7 @@ func getSetting(key string) string {
 	return setting.Value
 }
 
-// setSetting 向数据库写入单个设置值
+// setSetting 向数据库写入单个设置值（不存在则创建，已存在则更新）
 func setSetting(key, value string) error {
 	db := database.GetDB()
 	var setting models.GlobalSetting

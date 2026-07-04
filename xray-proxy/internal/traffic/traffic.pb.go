@@ -2,7 +2,7 @@
 // versions:
 // 	protoc-gen-go v1.36.11
 // 	protoc        v3.21.12
-// source: internal/traffic/traffic.proto
+// source: xray-proxy/internal/traffic/traffic.proto
 
 package traffic
 
@@ -30,7 +30,7 @@ type StreamTrafficRequest struct {
 
 func (x *StreamTrafficRequest) Reset() {
 	*x = StreamTrafficRequest{}
-	mi := &file_internal_traffic_traffic_proto_msgTypes[0]
+	mi := &file_xray_proxy_internal_traffic_traffic_proto_msgTypes[0]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -42,7 +42,7 @@ func (x *StreamTrafficRequest) String() string {
 func (*StreamTrafficRequest) ProtoMessage() {}
 
 func (x *StreamTrafficRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_traffic_traffic_proto_msgTypes[0]
+	mi := &file_xray_proxy_internal_traffic_traffic_proto_msgTypes[0]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -55,7 +55,7 @@ func (x *StreamTrafficRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StreamTrafficRequest.ProtoReflect.Descriptor instead.
 func (*StreamTrafficRequest) Descriptor() ([]byte, []int) {
-	return file_internal_traffic_traffic_proto_rawDescGZIP(), []int{0}
+	return file_xray_proxy_internal_traffic_traffic_proto_rawDescGZIP(), []int{0}
 }
 
 func (x *StreamTrafficRequest) GetApiKey() string {
@@ -76,7 +76,7 @@ type TrafficReport struct {
 
 func (x *TrafficReport) Reset() {
 	*x = TrafficReport{}
-	mi := &file_internal_traffic_traffic_proto_msgTypes[1]
+	mi := &file_xray_proxy_internal_traffic_traffic_proto_msgTypes[1]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -88,7 +88,7 @@ func (x *TrafficReport) String() string {
 func (*TrafficReport) ProtoMessage() {}
 
 func (x *TrafficReport) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_traffic_traffic_proto_msgTypes[1]
+	mi := &file_xray_proxy_internal_traffic_traffic_proto_msgTypes[1]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -101,7 +101,7 @@ func (x *TrafficReport) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TrafficReport.ProtoReflect.Descriptor instead.
 func (*TrafficReport) Descriptor() ([]byte, []int) {
-	return file_internal_traffic_traffic_proto_rawDescGZIP(), []int{1}
+	return file_xray_proxy_internal_traffic_traffic_proto_rawDescGZIP(), []int{1}
 }
 
 func (x *TrafficReport) GetDeltas() []*TrafficDelta {
@@ -121,7 +121,7 @@ func (x *TrafficReport) GetTimestamp() int64 {
 // 流量增量（按 inbound 维度推送）
 type TrafficDelta struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Email         string                 `protobuf:"bytes,1,opt,name=email,proto3" json:"email,omitempty"`                             // 用户邮箱（用于更新 user.traffic_used）
+	UserUuid      string                 `protobuf:"bytes,1,opt,name=user_uuid,json=userUuid,proto3" json:"user_uuid,omitempty"`       // 用户 UUID（写入 Xray User.Email 字段用于流量统计）
 	InboundTag    string                 `protobuf:"bytes,2,opt,name=inbound_tag,json=inboundTag,proto3" json:"inbound_tag,omitempty"` // 入站 tag（对应节点名称，用于节点级快照）
 	Delta         int64                  `protobuf:"varint,3,opt,name=delta,proto3" json:"delta,omitempty"`                            // 总流量增量（up+down）
 	DeltaUp       int64                  `protobuf:"varint,4,opt,name=delta_up,json=deltaUp,proto3" json:"delta_up,omitempty"`         // 上行增量
@@ -132,7 +132,7 @@ type TrafficDelta struct {
 
 func (x *TrafficDelta) Reset() {
 	*x = TrafficDelta{}
-	mi := &file_internal_traffic_traffic_proto_msgTypes[2]
+	mi := &file_xray_proxy_internal_traffic_traffic_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -144,7 +144,7 @@ func (x *TrafficDelta) String() string {
 func (*TrafficDelta) ProtoMessage() {}
 
 func (x *TrafficDelta) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_traffic_traffic_proto_msgTypes[2]
+	mi := &file_xray_proxy_internal_traffic_traffic_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -157,12 +157,12 @@ func (x *TrafficDelta) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TrafficDelta.ProtoReflect.Descriptor instead.
 func (*TrafficDelta) Descriptor() ([]byte, []int) {
-	return file_internal_traffic_traffic_proto_rawDescGZIP(), []int{2}
+	return file_xray_proxy_internal_traffic_traffic_proto_rawDescGZIP(), []int{2}
 }
 
-func (x *TrafficDelta) GetEmail() string {
+func (x *TrafficDelta) GetUserUuid() string {
 	if x != nil {
-		return x.Email
+		return x.UserUuid
 	}
 	return ""
 }
@@ -195,18 +195,18 @@ func (x *TrafficDelta) GetDeltaDown() int64 {
 	return 0
 }
 
-var File_internal_traffic_traffic_proto protoreflect.FileDescriptor
+var File_xray_proxy_internal_traffic_traffic_proto protoreflect.FileDescriptor
 
-const file_internal_traffic_traffic_proto_rawDesc = "" +
+const file_xray_proxy_internal_traffic_traffic_proto_rawDesc = "" +
 	"\n" +
-	"\x1einternal/traffic/traffic.proto\x12\atraffic\"/\n" +
+	")xray-proxy/internal/traffic/traffic.proto\x12\atraffic\"/\n" +
 	"\x14StreamTrafficRequest\x12\x17\n" +
 	"\aapi_key\x18\x01 \x01(\tR\x06apiKey\"\\\n" +
 	"\rTrafficReport\x12-\n" +
 	"\x06deltas\x18\x01 \x03(\v2\x15.traffic.TrafficDeltaR\x06deltas\x12\x1c\n" +
-	"\ttimestamp\x18\x02 \x01(\x03R\ttimestamp\"\x95\x01\n" +
-	"\fTrafficDelta\x12\x14\n" +
-	"\x05email\x18\x01 \x01(\tR\x05email\x12\x1f\n" +
+	"\ttimestamp\x18\x02 \x01(\x03R\ttimestamp\"\x9c\x01\n" +
+	"\fTrafficDelta\x12\x1b\n" +
+	"\tuser_uuid\x18\x01 \x01(\tR\buserUuid\x12\x1f\n" +
 	"\vinbound_tag\x18\x02 \x01(\tR\n" +
 	"inboundTag\x12\x14\n" +
 	"\x05delta\x18\x03 \x01(\x03R\x05delta\x12\x19\n" +
@@ -217,24 +217,24 @@ const file_internal_traffic_traffic_proto_rawDesc = "" +
 	"\rStreamTraffic\x12\x1d.traffic.StreamTrafficRequest\x1a\x16.traffic.TrafficReport0\x01B\x1dZ\x1bxray-proxy/internal/trafficb\x06proto3"
 
 var (
-	file_internal_traffic_traffic_proto_rawDescOnce sync.Once
-	file_internal_traffic_traffic_proto_rawDescData []byte
+	file_xray_proxy_internal_traffic_traffic_proto_rawDescOnce sync.Once
+	file_xray_proxy_internal_traffic_traffic_proto_rawDescData []byte
 )
 
-func file_internal_traffic_traffic_proto_rawDescGZIP() []byte {
-	file_internal_traffic_traffic_proto_rawDescOnce.Do(func() {
-		file_internal_traffic_traffic_proto_rawDescData = protoimpl.X.CompressGZIP(unsafe.Slice(unsafe.StringData(file_internal_traffic_traffic_proto_rawDesc), len(file_internal_traffic_traffic_proto_rawDesc)))
+func file_xray_proxy_internal_traffic_traffic_proto_rawDescGZIP() []byte {
+	file_xray_proxy_internal_traffic_traffic_proto_rawDescOnce.Do(func() {
+		file_xray_proxy_internal_traffic_traffic_proto_rawDescData = protoimpl.X.CompressGZIP(unsafe.Slice(unsafe.StringData(file_xray_proxy_internal_traffic_traffic_proto_rawDesc), len(file_xray_proxy_internal_traffic_traffic_proto_rawDesc)))
 	})
-	return file_internal_traffic_traffic_proto_rawDescData
+	return file_xray_proxy_internal_traffic_traffic_proto_rawDescData
 }
 
-var file_internal_traffic_traffic_proto_msgTypes = make([]protoimpl.MessageInfo, 3)
-var file_internal_traffic_traffic_proto_goTypes = []any{
+var file_xray_proxy_internal_traffic_traffic_proto_msgTypes = make([]protoimpl.MessageInfo, 3)
+var file_xray_proxy_internal_traffic_traffic_proto_goTypes = []any{
 	(*StreamTrafficRequest)(nil), // 0: traffic.StreamTrafficRequest
 	(*TrafficReport)(nil),        // 1: traffic.TrafficReport
 	(*TrafficDelta)(nil),         // 2: traffic.TrafficDelta
 }
-var file_internal_traffic_traffic_proto_depIdxs = []int32{
+var file_xray_proxy_internal_traffic_traffic_proto_depIdxs = []int32{
 	2, // 0: traffic.TrafficReport.deltas:type_name -> traffic.TrafficDelta
 	0, // 1: traffic.TrafficService.StreamTraffic:input_type -> traffic.StreamTrafficRequest
 	1, // 2: traffic.TrafficService.StreamTraffic:output_type -> traffic.TrafficReport
@@ -245,26 +245,26 @@ var file_internal_traffic_traffic_proto_depIdxs = []int32{
 	0, // [0:1] is the sub-list for field type_name
 }
 
-func init() { file_internal_traffic_traffic_proto_init() }
-func file_internal_traffic_traffic_proto_init() {
-	if File_internal_traffic_traffic_proto != nil {
+func init() { file_xray_proxy_internal_traffic_traffic_proto_init() }
+func file_xray_proxy_internal_traffic_traffic_proto_init() {
+	if File_xray_proxy_internal_traffic_traffic_proto != nil {
 		return
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
-			RawDescriptor: unsafe.Slice(unsafe.StringData(file_internal_traffic_traffic_proto_rawDesc), len(file_internal_traffic_traffic_proto_rawDesc)),
+			RawDescriptor: unsafe.Slice(unsafe.StringData(file_xray_proxy_internal_traffic_traffic_proto_rawDesc), len(file_xray_proxy_internal_traffic_traffic_proto_rawDesc)),
 			NumEnums:      0,
 			NumMessages:   3,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
-		GoTypes:           file_internal_traffic_traffic_proto_goTypes,
-		DependencyIndexes: file_internal_traffic_traffic_proto_depIdxs,
-		MessageInfos:      file_internal_traffic_traffic_proto_msgTypes,
+		GoTypes:           file_xray_proxy_internal_traffic_traffic_proto_goTypes,
+		DependencyIndexes: file_xray_proxy_internal_traffic_traffic_proto_depIdxs,
+		MessageInfos:      file_xray_proxy_internal_traffic_traffic_proto_msgTypes,
 	}.Build()
-	File_internal_traffic_traffic_proto = out.File
-	file_internal_traffic_traffic_proto_goTypes = nil
-	file_internal_traffic_traffic_proto_depIdxs = nil
+	File_xray_proxy_internal_traffic_traffic_proto = out.File
+	file_xray_proxy_internal_traffic_traffic_proto_goTypes = nil
+	file_xray_proxy_internal_traffic_traffic_proto_depIdxs = nil
 }

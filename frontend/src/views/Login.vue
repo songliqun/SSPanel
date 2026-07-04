@@ -26,9 +26,6 @@
         <el-form-item label="密码" prop="password">
           <el-input v-model="registerForm.password" type="password" show-password />
         </el-form-item>
-        <el-form-item label="邮箱" prop="email">
-          <el-input v-model="registerForm.email" />
-        </el-form-item>
         <el-form-item>
           <el-button type="primary" @click="handleRegisterSubmit" :loading="registerLoading">注册</el-button>
           <el-button @click="registerVisible = false">取消</el-button>
@@ -66,16 +63,11 @@ const registerVisible = ref(false)
 const registerForm = reactive({
   username: '',
   password: '',
-  email: '',
 })
 
 const registerRules = reactive<FormRules>({
   username: [{ required: true, message: '请输入用户名', trigger: 'blur' }],
   password: [{ required: true, message: '请输入密码', trigger: 'blur' }],
-  email: [
-    { required: true, message: '请输入邮箱', trigger: 'blur' },
-    { type: 'email', message: '请输入有效的邮箱地址', trigger: 'blur' },
-  ],
 })
 
 const registerFormRef = ref<FormInstance>()

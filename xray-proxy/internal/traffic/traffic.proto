@@ -1,3 +1,4 @@
+
 syntax = "proto3";
 
 package traffic;
@@ -21,7 +22,7 @@ message TrafficReport {
 
 // 流量增量（按 inbound 维度推送）
 message TrafficDelta {
-  string email = 1;       // 用户邮箱（用于更新 user.traffic_used）
+  string user_uuid = 1;         // 用户 UUID（写入 Xray User.Email 字段用于流量统计）
   string inbound_tag = 2; // 入站 tag（对应节点名称，用于节点级快照）
   int64 delta = 3;        // 总流量增量（up+down）
   int64 delta_up = 4;     // 上行增量

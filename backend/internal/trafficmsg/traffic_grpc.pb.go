@@ -25,6 +25,8 @@ const (
 // TrafficServiceClient is the client API for TrafficService service.
 //
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
+//
+// 流量服务
 type TrafficServiceClient interface {
 	StreamTraffic(ctx context.Context, in *StreamTrafficRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[TrafficReport], error)
 }
@@ -59,6 +61,8 @@ type TrafficService_StreamTrafficClient = grpc.ServerStreamingClient[TrafficRepo
 // TrafficServiceServer is the server API for TrafficService service.
 // All implementations must embed UnimplementedTrafficServiceServer
 // for forward compatibility.
+//
+// 流量服务
 type TrafficServiceServer interface {
 	StreamTraffic(*StreamTrafficRequest, grpc.ServerStreamingServer[TrafficReport]) error
 	mustEmbedUnimplementedTrafficServiceServer()

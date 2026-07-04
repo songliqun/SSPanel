@@ -12,7 +12,6 @@
           </template>
           <el-descriptions :column="1" border>
             <el-descriptions-item label="用户名">{{ profile.username }}</el-descriptions-item>
-            <el-descriptions-item label="邮箱">{{ profile.email }}</el-descriptions-item>
             <el-descriptions-item label="状态">
               <el-tag :type="profile.isActive ? 'success' : 'info'">
                 {{ profile.isActive ? '启用' : '禁用' }}
@@ -68,7 +67,14 @@
             </div>
           </template>
           <el-table :data="myNodes" style="width: 100%;" v-loading="nodesLoading">
-            <el-table-column prop="node.name" label="节点名称" width="200" />
+            <el-table-column label="节点名称" min-width="250">
+              <template #default="{ row }">
+                <span v-if="row.useParent && row.parentNodeName">
+                  {{ row.parentNodeName }} → {{ row.node?.name || '' }}
+                </span>
+                <span v-else>{{ row.node?.name || '' }}</span>
+              </template>
+            </el-table-column>
             <el-table-column label="协议" width="100">
               <template #default="{ row }">
                 <el-tag size="small">{{ formatProtocol(row.node.protocol) }}</el-tag>
@@ -160,7 +166,6 @@ import {
 
 const profile = ref({
   username: '',
-  email: '',
   isActive: true,
   expiresAt: '',
   trafficUsed: 0,

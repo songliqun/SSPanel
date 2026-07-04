@@ -189,37 +189,51 @@ func buildClashConfig(nodeUsers []models.NodeUser, enableFreeNode bool) (string,
 		nodeNameMap[nu.Node.ID] = proxyName
 	}
 
+	// 去重标记：同一个 (nodeId, useParent) 只处理一次
+	type nodeKey struct {
+		NodeID    uint
+		UseParent bool
+	}
+	processed := make(map[nodeKey]bool)
+
 	for _, nu := range nodeUsers {
 		if nu.Node == nil {
 			continue
 		}
 		node := *nu.Node
+		key := nodeKey{NodeID: node.ID, UseParent: nu.UseParent}
+		if processed[key] {
+			continue
+		}
+		processed[key] = true
+
 		proxyName, serverAddr := buildProxyName(nu, node)
 
-		// 基础节点名始终放入 plainNames（替换 {{node_name}}）
-		plainNames = append(plainNames, proxyName)
-
-		// 获取不带前置节点的原始配置
-		baseConfig := buildProxyConfigSingle(nu, node, proxyName, serverAddr)
-		nodeInfoBuilder.WriteString(baseConfig)
-		nodeInfoBuilder.WriteString("\n")
-
-		// 如果配置了前置节点，生成链式代理，链式代理名放入 dialerNames（替换 {{node_dialer}}）
-		if node.ParentNodeType == "node" && node.ParentNodeId > 0 {
-			if parentName, ok := nodeNameMap[node.ParentNodeId]; ok {
-				chainedName := fmt.Sprintf("%s -> %s", proxyName, parentName)
+		if nu.UseParent {
+			// 仅生成链式代理配置（通过前置节点访问）
+			if node.ParentNodeType == "node" && node.ParentNodeId > 0 {
+				if parentName, ok := nodeNameMap[node.ParentNodeId]; ok {
+					chainedName := fmt.Sprintf("%s -> %s", proxyName, parentName)
+					dialerNames = append(dialerNames, chainedName)
+					chainedConfig := buildProxyConfigSingle(nu, node, chainedName, serverAddr)
+					chainedConfig = addDialerProxy(chainedConfig, parentName)
+					nodeInfoBuilder.WriteString(chainedConfig)
+					nodeInfoBuilder.WriteString("\n")
+				}
+			} else if node.ParentNodeType == "group" && hasMiddleNodeGroup {
+				chainedName := fmt.Sprintf("%s -> ♻️ 中间节点", proxyName)
 				dialerNames = append(dialerNames, chainedName)
 				chainedConfig := buildProxyConfigSingle(nu, node, chainedName, serverAddr)
-				chainedConfig = addDialerProxy(chainedConfig, parentName)
+				chainedConfig = addDialerProxy(chainedConfig, "♻️ 中间节点")
 				nodeInfoBuilder.WriteString(chainedConfig)
 				nodeInfoBuilder.WriteString("\n")
 			}
-		} else if node.ParentNodeType == "group" && hasMiddleNodeGroup {
-			chainedName := fmt.Sprintf("%s -> ♻️ 中间节点", proxyName)
-			dialerNames = append(dialerNames, chainedName)
-			chainedConfig := buildProxyConfigSingle(nu, node, chainedName, serverAddr)
-			chainedConfig = addDialerProxy(chainedConfig, "♻️ 中间节点")
-			nodeInfoBuilder.WriteString(chainedConfig)
+		} else {
+			// 生成直接访问的基础配置（替换 {{node_name}}）
+			plainNames = append(plainNames, proxyName)
+
+			baseConfig := buildProxyConfigSingle(nu, node, proxyName, serverAddr)
+			nodeInfoBuilder.WriteString(baseConfig)
 			nodeInfoBuilder.WriteString("\n")
 		}
 	}
@@ -242,19 +256,18 @@ func buildClashConfig(nodeUsers []models.NodeUser, enableFreeNode bool) (string,
 	// 如果没有 dialer 节点，整行移除 {{node_dialer}} 占位符行
 	config = replacePlaceholderLine(config, "{{node_dialer}}", dialerNamesStr)
 
-	// 替换 {{free_url}}（模板中的 proxy-providers 占位符）
-	freeURL := GetFreeURL()
-	if freeURL != "" {
-		config = strings.ReplaceAll(config, "{{free_url}}", freeURL)
-	} else {
-		config = strings.ReplaceAll(config, "{{free_url}}", "")
-	}
-
 	// 始终移除 FreeNode 标记注释
 	config = stripFreeNodeComments(config)
 
-	// 根据用户 FreeNode 开关决定是否移除免费节点相关内容
-	if !enableFreeNode {
+	// 根据用户 FreeNode 开关决定是否处理免费节点相关内容
+	if enableFreeNode {
+		freeURL := GetFreeURL()
+		if freeURL != "" {
+			config = strings.ReplaceAll(config, "{{free_url}}", freeURL)
+		} else {
+			config = strings.ReplaceAll(config, "{{free_url}}", "")
+		}
+	} else {
 		config = stripFreeNodeSections(config)
 	}
 

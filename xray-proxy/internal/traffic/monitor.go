@@ -16,7 +16,7 @@ import (
 
 // UserTraffic 用户流量信息（从 Xray 拉取的累计值）
 type UserTraffic struct {
-	Email string
+	UserUUID string `json:"userUuid"` // 用户 UUID (对应 Xray User.Email)
 	Down  int64
 	Up    int64
 }
@@ -38,12 +38,12 @@ type Monitor struct {
 	// 轮询间隔
 	interval time.Duration
 
-	// baselineMap: email -> 上次查询的累计流量（用于计算增量）
+	// baselineMap: xrayEmail(uuid) -> 上次查询的累计流量（用于计算增量）
 	mu          sync.Mutex
-	baselineMap    map[string]int64   // email -> 上次查询的累计总流量（up+down）
-	baselineUp     map[string]int64   // email -> 上次查询的累计上行流量
-	baselineDown   map[string]int64   // email -> 上次查询的累计下行流量
-	seen           map[string]bool    // email -> 是否已初始化 baseline（避免零值误判）
+	baselineMap    map[string]int64   // xrayEmail(uuid) -> 上次查询的累计总流量（up+down）
+	baselineUp     map[string]int64   // xrayEmail(uuid) -> 上次查询的累计上行流量
+	baselineDown   map[string]int64   // xrayEmail(uuid) -> 上次查询的累计下行流量
+	seen           map[string]bool    // xrayEmail(uuid) -> 是否已初始化 baseline（避免零值误判）
 	// inbound 级别 baseline（用于 per-inbound 快照）
 	inboundBaselineMap map[string]int64   // inbound_tag -> 累计总流量
 	inboundBaselineUp  map[string]int64   // inbound_tag -> 累计上行
@@ -190,7 +190,7 @@ func (m *Monitor) sendInitialSync(stream TrafficService_StreamTrafficServer) {
 	deltas := make([]*TrafficDelta, 0, len(trafficList))
 	for _, t := range trafficList {
 		deltas = append(deltas, &TrafficDelta{
-			Email:     t.Email,
+			UserUuid: t.UserUUID,
 			Delta:     -1, // 特殊标记：初始全量同步
 			DeltaUp:   t.Up,
 			DeltaDown: t.Down,
@@ -301,16 +301,16 @@ func (m *Monitor) checkOnce() {
 	resetCount := 0
 	for _, t := range trafficList {
 		total := t.Up + t.Down
-		prevUp := m.baselineUp[t.Email]
-		prevDown := m.baselineDown[t.Email]
-		isFirst := !m.seen[t.Email]
+		prevUp := m.baselineUp[t.UserUUID]
+		prevDown := m.baselineDown[t.UserUUID]
+		isFirst := !m.seen[t.UserUUID]
 
 		if isFirst {
 			// 首次查询：用当前值初始化 baseline，不产生增量推送
-			m.seen[t.Email] = true
-			m.baselineMap[t.Email] = total
-			m.baselineUp[t.Email] = t.Up
-			m.baselineDown[t.Email] = t.Down
+			m.seen[t.UserUUID] = true
+			m.baselineMap[t.UserUUID] = total
+			m.baselineUp[t.UserUUID] = t.Up
+			m.baselineDown[t.UserUUID] = t.Down
 			continue
 		}
 
@@ -321,24 +321,24 @@ func (m *Monitor) checkOnce() {
 			resetCount++
 			// 计数器归零（Xray 重启），直接用当前值重置 baseline
 			// 注意：不推送负 delta，Xray 重启前后的小部分流量可能丢失
-			m.baselineMap[t.Email] = total
-			m.baselineUp[t.Email] = t.Up
-			m.baselineDown[t.Email] = t.Down
+			m.baselineMap[t.UserUUID] = total
+			m.baselineUp[t.UserUUID] = t.Up
+			m.baselineDown[t.UserUUID] = t.Down
 			continue
 		}
 
 		delta := deltaUp + deltaDown
 		if delta > 0 {
 			deltas = append(deltas, &TrafficDelta{
-				Email:     t.Email,
+				UserUuid:  t.UserUUID,
 				Delta:     delta,
 				DeltaUp:   deltaUp,
 				DeltaDown: deltaDown,
 			})
 		}
-		m.baselineMap[t.Email] = total
-		m.baselineUp[t.Email] = t.Up
-		m.baselineDown[t.Email] = t.Down
+		m.baselineMap[t.UserUUID] = total
+		m.baselineUp[t.UserUUID] = t.Up
+		m.baselineDown[t.UserUUID] = t.Down
 	}
 
 	// 如果大量用户计数器归零（超过一半），判定为 Xray 重启事件，记录日志
@@ -555,14 +555,14 @@ func (m *Monitor) queryXrayTraffic() ([]*UserTraffic, error) {
 
 		parts := splitStatName(name)
 		if len(parts) >= 4 && parts[0] == "user" && parts[2] == "traffic" {
-			email := parts[1]
-			if _, ok := trafficMap[email]; !ok {
-				trafficMap[email] = &UserTraffic{Email: email}
+			userUUID := parts[1] // Xray stats 中的 user identifier，实际存储用户 UUID
+			if _, ok := trafficMap[userUUID]; !ok {
+				trafficMap[userUUID] = &UserTraffic{UserUUID: userUUID}
 			}
 			if parts[3] == "uplink" {
-				trafficMap[email].Up = value
+				trafficMap[userUUID].Up = value
 			} else if parts[3] == "downlink" {
-				trafficMap[email].Down = value
+				trafficMap[userUUID].Down = value
 			}
 		}
 	}

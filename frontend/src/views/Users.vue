@@ -11,7 +11,11 @@
       <el-table :data="users" style="width: 100%">
         <el-table-column prop="id" label="ID" width="60" />
         <el-table-column prop="username" label="用户名" width="120" />
-        <el-table-column prop="email" label="邮箱" width="200" />
+        <el-table-column prop="uuid" label="UUID" min-width="200">
+          <template #default="{ row }">
+            <span style="font-family: monospace; font-size: 12px;" :title="row.uuid">{{ row.uuid || '-' }}</span>
+          </template>
+        </el-table-column>
         <el-table-column prop="role" label="角色" width="80">
           <template #default="{ row }">
             <el-tag :type="row.role === 'admin' ? 'danger' : 'primary'">{{ row.role }}</el-tag>
@@ -58,15 +62,6 @@
         <el-form-item label="密码" prop="password" v-if="!isEdit">
           <el-input v-model="form.password" type="password" show-password />
         </el-form-item>
-        <el-form-item label="邮箱" prop="email">
-          <el-input v-model="form.email" />
-        </el-form-item>
-        <el-form-item label="角色" prop="role">
-          <el-select v-model="form.role">
-            <el-option label="管理员" value="admin" />
-            <el-option label="用户" value="user" />
-          </el-select>
-        </el-form-item>
         <el-form-item label="UUID" v-if="isEdit">
           <div style="display: flex; align-items: center; gap: 8px; width: 100%;">
             <el-input v-model="form.uuid" readonly style="flex: 1;" />
@@ -75,6 +70,12 @@
               重置
             </el-button>
           </div>
+        </el-form-item>
+        <el-form-item label="角色" prop="role">
+          <el-select v-model="form.role">
+            <el-option label="管理员" value="admin" />
+            <el-option label="用户" value="user" />
+          </el-select>
         </el-form-item>
         <el-form-item label="启用状态">
           <el-switch v-model="form.isActive" />
@@ -96,14 +97,23 @@
         </el-form-item>
         <el-form-item label="可访问节点" v-if="isEdit">
           <el-checkbox-group v-model="selectedNodeIds">
-            <el-checkbox
-              v-for="node in nodeList"
-              :key="node.id"
-              :label="node.id"
-              style="margin-right: 12px; margin-bottom: 6px; display: inline-block;"
-            >
-              {{ node.name }} ({{ node.protocol.toUpperCase() }})
-            </el-checkbox>
+            <div v-for="node in nodeList" :key="'n-' + node.id" style="display: contents;">
+              <!-- 通过前置节点访问（仅当节点配置了前置节点时显示） -->
+              <el-checkbox
+                v-if="node.parentNodeType"
+                :label="-node.id"
+                style="margin-right: 12px; margin-bottom: 6px; display: inline-block;"
+              >
+                {{ getParentNodeLabel(node) }} → {{ node.name }} ({{ node.protocol.toUpperCase() }})
+              </el-checkbox>
+              <!-- 直接访问 -->
+              <el-checkbox
+                :label="node.id"
+                style="margin-right: 12px; margin-bottom: 6px; display: inline-block;"
+              >
+                {{ node.name }} ({{ node.protocol.toUpperCase() }})
+              </el-checkbox>
+            </div>
           </el-checkbox-group>
           <div v-if="nodeList.length === 0" style="color: #999; font-size: 13px;">
             暂无可用节点
@@ -137,7 +147,6 @@ const resettingUuid = ref(false)
 const form = reactive({
   username: '',
   password: '',
-  email: '',
   uuid: '',
   role: 'user',
   isActive: true,
@@ -149,10 +158,6 @@ const form = reactive({
 const rules = reactive<FormRules>({
   username: [{ required: true, message: '请输入用户名', trigger: 'blur' }],
   password: [{ required: true, message: '请输入密码', trigger: 'blur' }],
-  email: [
-    { required: true, message: '请输入邮箱', trigger: 'blur' },
-    { type: 'email', message: '请输入有效的邮箱地址', trigger: 'blur' },
-  ],
 })
 
 const formRef = ref<FormInstance>()
@@ -180,11 +185,22 @@ async function loadNodes() {
 async function loadUserNodes(userId: number) {
   try {
     const nodeUsers = await userAPI.userNodes(userId)
-    selectedNodeIds.value = nodeUsers.map((nu: any) => nu.nodeId)
+    selectedNodeIds.value = nodeUsers.map((nu: any) => {
+      // useParent=true 的节点使用负数 ID，与后端约定一致
+      return nu.useParent ? -nu.nodeId : nu.nodeId
+    })
   } catch (error) {
     console.error(error)
     selectedNodeIds.value = []
   }
+}
+
+function getParentNodeLabel(node: any): string {
+  if (node.parentNodeType === 'group') {
+    return '♻️ 中间节点'
+  }
+  const parent = nodeList.value.find((n: any) => n.id === node.parentId)
+  return parent ? parent.name : `节点(${node.parentId})`
 }
 
 function showAddDialog() {
@@ -192,7 +208,6 @@ function showAddDialog() {
   Object.assign(form, {
     username: '',
     password: '',
-    email: '',
     uuid: '',
     role: 'user',
     isActive: true,
@@ -212,7 +227,6 @@ async function showEditDialog(row: any) {
   Object.assign(form, {
     username: row.username,
     password: '',
-    email: row.email,
     uuid: row.uuid || '',
     role: row.role,
     isActive: row.isActive,
@@ -268,8 +282,8 @@ async function resetUuid() {
 
   resettingUuid.value = true
   try {
-    form.uuid = crypto.randomUUID()
-    await userAPI.update(editingId.value, form)
+    const res: any = await userAPI.resetUuid(editingId.value)
+    form.uuid = res.uuid
     ElMessage.success('UUID 已重置')
     loadUsers()
   } catch (error) {

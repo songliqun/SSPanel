@@ -11,8 +11,7 @@ type User struct {
 	ID              uint           `gorm:"primaryKey" json:"id"`
 	Username        string         `gorm:"uniqueIndex;size:50" json:"username"`
 	Password        string         `gorm:"size:100" json:"-"`
-	Email           string         `gorm:"size:100" json:"email"`
-	UUID            string         `gorm:"size:100" json:"uuid"`
+	UUID            string         `gorm:"size:36;column:uuid" json:"uuid"` // 用户唯一标识（写入 Xray User.Email 字段用于流量统计）
 	Role            string         `gorm:"size:20;default:user" json:"role"`
 	IsActive        bool           `gorm:"default:true" json:"isActive"`
 	LastLoginAt     time.Time      `json:"lastLoginAt"`
@@ -126,10 +125,11 @@ type NodeUser struct {
 	ID        uint      `gorm:"primaryKey" json:"id"`
 	NodeID    uint      `gorm:"index" json:"nodeId"`
 	UserID    uint      `gorm:"index" json:"userId"`
-	Email     string    `gorm:"size:100" json:"email"`
+	UUID      string    `gorm:"size:36;column:uuid" json:"uuid"` // 用户唯一标识（写入 Xray User.Email 字段用于流量统计）
 	Sort      int       `gorm:"default:0" json:"sort"`
 	Enable    bool      `gorm:"default:true" json:"enable"`
-	Flow      string    `gorm:"size:20;default:''" json:"flow"`
+	Flow      string `gorm:"size:20;default:''" json:"flow"`
+	UseParent bool   `gorm:"default:false;column:use_parent" json:"useParent"` // 是否使用前置节点（链式代理）
 	CreatedAt time.Time `json:"createdAt"`
 	UpdatedAt time.Time `json:"updatedAt"`
 

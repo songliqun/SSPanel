@@ -60,9 +60,9 @@ type XrayAPIConfig struct {
 
 // UserTraffic 用户流量信息
 type UserTraffic struct {
-	Email string
-	Down  int64
-	Up    int64
+	UserUUID string // Xray Email 标识符（实际存储用户 UUID）
+	Down     int64
+	Up       int64
 }
 
 // StatItem 流量统计项
@@ -85,19 +85,19 @@ type ConnectionTestResult struct {
 
 // ClientInfo 入站中的用户信息
 type ClientInfo struct {
-	ID     string `json:"id"`
-	Email  string `json:"email"`
-	Flow   string `json:"flow"`
-	Up     int64  `json:"up,omitempty"`
-	Down   int64  `json:"down,omitempty"`
+	UserUUID string `json:"userUuid"` // Xray Email 标识符（实际存储用户 UUID）
+	ID       string `json:"id"`
+	Flow     string `json:"flow"`
+	Up       int64  `json:"up,omitempty"`
+	Down     int64  `json:"down,omitempty"`
 }
 
 // UserTrafficInfo 用户流量信息 (用于连接测试返回)
 type UserTrafficInfo struct {
-	Email string `json:"email"`
-	Up    int64  `json:"up"`
-	Down  int64  `json:"down"`
-	Total int64  `json:"total"`
+	UserUUID string `json:"userUuid"` // Xray Email 标识符（实际存储用户 UUID）
+	Up       int64  `json:"up"`
+	Down     int64  `json:"down"`
+	Total    int64  `json:"total"`
 }
 
 // InboundDetail 入站详细信息 — 结构与 Xray 配置 JSON 一致
@@ -192,10 +192,10 @@ type NodeInboundInfo struct {
 
 // NodeUserInfo 节点用户信息 (用于添加/修改用户)
 type NodeUserInfo struct {
-	Email     string // Xray User.Email（用于 stats 标识和 RemoveUser）
-	ID        string // 协议账号凭证（VMess/VLESS 的 UUID，SS 的密码等）
-	Flow      string
-	Protocol  string
+	UserUUID string // Xray Email 标识符（实际存储用户 UUID）
+	ID       string // 协议账号凭证（VMess/VLESS 的 UUID，SS 的密码等）
+	Flow     string
+	Protocol string
 	UserLevel uint32
 }
 
@@ -324,7 +324,7 @@ func (c *XrayAPIClient) TestConnectionDetail() (*ConnectionTestResult, error) {
 	allTraffic, err := c.GetAllUserTraffic(false)
 	trafficMap := make(map[string]*UserTraffic)
 	for _, t := range allTraffic {
-		trafficMap[t.Email] = t
+		trafficMap[t.UserUUID] = t
 	}
 
 	for _, ib := range details {
@@ -333,11 +333,11 @@ func (c *XrayAPIClient) TestConnectionDetail() (*ConnectionTestResult, error) {
 		}
 		for _, clientList := range [][]ClientInfo{ib.Settings.Clients, ib.Settings.Users} {
 			for i := range clientList {
-				email := clientList[i].Email
-				if email == "" {
-					email = clientList[i].ID
+				userUUID := clientList[i].UserUUID
+				if userUUID == "" {
+					userUUID = clientList[i].ID
 				}
-				if t, ok := trafficMap[email]; ok {
+				if t, ok := trafficMap[userUUID]; ok {
 					clientList[i].Up = t.Up
 					clientList[i].Down = t.Down
 				}
@@ -346,12 +346,12 @@ func (c *XrayAPIClient) TestConnectionDetail() (*ConnectionTestResult, error) {
 	}
 
 	var users []UserTrafficInfo
-	for email, t := range trafficMap {
+	for userUUID, t := range trafficMap {
 		users = append(users, UserTrafficInfo{
-			Email: email,
-			Up:    t.Up,
-			Down:  t.Down,
-			Total: t.Up + t.Down,
+			UserUUID: userUUID,
+			Up:       t.Up,
+			Down:     t.Down,
+			Total:    t.Up + t.Down,
 		})
 	}
 	if users == nil {
@@ -422,18 +422,18 @@ func (c *XrayAPIClient) ListInboundsDetail() ([]*InboundDetail, error) {
 	return details, nil
 }
 
-func (c *XrayAPIClient) GetUserTraffic(email string, reset bool) (*UserTraffic, error) {
+func (c *XrayAPIClient) GetUserTraffic(uuid string, reset bool) (*UserTraffic, error) {
 	allTraffic, err := c.GetAllUserTraffic(reset)
 	if err != nil {
 		return nil, err
 	}
 
 	for _, t := range allTraffic {
-		if t.Email == email {
+		if t.UserUUID == uuid {
 			return t, nil
 		}
 	}
-	return nil, fmt.Errorf("user %s not found", email)
+	return nil, fmt.Errorf("user %s not found", uuid)
 }
 
 func (c *XrayAPIClient) GetAllUserTraffic(reset bool) ([]*UserTraffic, error) {
@@ -460,14 +460,14 @@ func (c *XrayAPIClient) GetAllUserTraffic(reset bool) ([]*UserTraffic, error) {
 		if len(name) > 0 {
 			parts := splitStatName(name)
 			if len(parts) >= 4 && parts[0] == "user" && parts[2] == "traffic" {
-				email := parts[1]
-				if _, ok := trafficMap[email]; !ok {
-					trafficMap[email] = &UserTraffic{Email: email}
+				userUUID := parts[1] // Xray stats 中的 user identifier，实际存储用户 UUID
+				if _, ok := trafficMap[userUUID]; !ok {
+					trafficMap[userUUID] = &UserTraffic{UserUUID: userUUID}
 				}
 				if parts[3] == "uplink" {
-					trafficMap[email].Up = value
+					trafficMap[userUUID].Up = value
 				} else if parts[3] == "downlink" {
-					trafficMap[email].Down = value
+					trafficMap[userUUID].Down = value
 				}
 			}
 		}
@@ -594,7 +594,7 @@ func (c *XrayAPIClient) AlterInboundAddUser(inboundTag string, info NodeUserInfo
 
 	user := &protocol.User{
 		Level:   info.UserLevel,
-		Email:   info.Email,
+		Email:   info.UserUUID, // Xray 协议层 Email 字段，实际存储用户 UUID
 		Account: account,
 	}
 
@@ -608,12 +608,12 @@ func (c *XrayAPIClient) AlterInboundAddUser(inboundTag string, info NodeUserInfo
 		Operation: serial.ToTypedMessage(operation),
 	})
 	if err != nil {
-		return fmt.Errorf("AlterInbound AddUser failed for %s@%s: %w", info.Email, inboundTag, err)
+		return fmt.Errorf("AlterInbound AddUser failed for %s@%s: %w", info.UserUUID, inboundTag, err)
 	}
 	return nil
 }
 
-func (c *XrayAPIClient) AlterInboundRemoveUser(inboundTag string, email string) error {
+func (c *XrayAPIClient) AlterInboundRemoveUser(inboundTag string, userUUID string) error {
 	if err := c.init(); err != nil {
 		return err
 	}
@@ -621,7 +621,7 @@ func (c *XrayAPIClient) AlterInboundRemoveUser(inboundTag string, email string) 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(c.timeout)*time.Second)
 	defer cancel()
 
-	operation := &command.RemoveUserOperation{Email: email}
+	operation := &command.RemoveUserOperation{Email: userUUID} // Xray 协议层 Email，实际存储用户 UUID
 
 	client := *c.hsClient
 	_, err := client.AlterInbound(ctx, &command.AlterInboundRequest{
@@ -629,7 +629,7 @@ func (c *XrayAPIClient) AlterInboundRemoveUser(inboundTag string, email string) 
 		Operation: serial.ToTypedMessage(operation),
 	})
 	if err != nil {
-		return fmt.Errorf("AlterInbound RemoveUser failed for %s@%s: %w", email, inboundTag, err)
+		return fmt.Errorf("AlterInbound RemoveUser failed for %s@%s: %w", userUUID, inboundTag, err)
 	}
 	return nil
 }
@@ -1150,16 +1150,16 @@ func extractClientInfo(users []*protocol.User) []ClientInfo {
 
 	var clients []ClientInfo
 	for _, u := range users {
-		email := u.GetEmail()
+		xrayEmail := u.GetEmail() // Xray 协议层 Email，实际存储用户 UUID
 		client := ClientInfo{
-			Email: email,
-			ID:    email,
+			UserUUID: xrayEmail,
+			ID:       xrayEmail,
 		}
 
-		if account := u.GetAccount(); account != nil {
-			protoMsg, err := account.GetInstance()
-			if err != nil {
-				log.Printf("[extractClientInfo] %s: failed to get account instance: %v", email, err)
+	if account := u.GetAccount(); account != nil {
+		protoMsg, err := account.GetInstance()
+		if err != nil {
+			log.Printf("[extractClientInfo] %s: failed to get account instance: %v", xrayEmail, err)
 				clients = append(clients, client)
 				continue
 			}
@@ -1191,14 +1191,14 @@ func extractClientInfo(users []*protocol.User) []ClientInfo {
 				if fp, ok := protoMsg.(flowProvider); ok {
 					client.Flow = fp.GetFlow()
 				}
-				log.Printf("[extractClientInfo] %s: unknown account type %T", email, protoMsg)
+				log.Printf("[extractClientInfo] %s: unknown account type %T", xrayEmail, protoMsg)
 			}
 		} else {
-			log.Printf("[extractClientInfo] %s: no account found in user object", email)
+			log.Printf("[extractClientInfo] %s: no account found in user object", xrayEmail)
 		}
 
 		if client.ID == "" {
-			client.ID = email
+			client.ID = xrayEmail
 		}
 
 		clients = append(clients, client)

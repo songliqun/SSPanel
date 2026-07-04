@@ -79,11 +79,15 @@ func (s *StatsService) GetTrafficTimeline(c *gin.Context) {
 		return
 	}
 
-	// 按节点分组
+	// 按节点分组，返回快照点给前端渲染
+	// speed = traffic / interval（interval=10s），单位 bytes/s
+	const snapshotIntervalSeconds = float64(10)
+
 	type seriesPoint struct {
-		Time    string `json:"time"`
-		Traffic int64  `json:"traffic"`
+		Time  string  `json:"time"`
+		Speed float64 `json:"speed"` // bytes/s，由增量流量除以时间间隔得到
 	}
+
 	type seriesGroup struct {
 		NodeID   uint          `json:"nodeId"`
 		NodeName string        `json:"nodeName"`
@@ -91,25 +95,25 @@ func (s *StatsService) GetTrafficTimeline(c *gin.Context) {
 		Data     []seriesPoint `json:"data"`
 	}
 
-	groupMap := make(map[string]*seriesGroup) // serverID+nodeName -> group
+	groupMap := make(map[string]*seriesGroup) // serverID-nodeName -> group
 	var groupKeys []string                     // 保持顺序
-	for _, s := range snapshots {
-		// 使用 serverId + nodeName 作为 key，避免不同服务器下同名节点被错误合并
-		key := fmt.Sprintf("%d-%s", s.ServerID, s.NodeName)
+	for _, snap := range snapshots {
+		key := fmt.Sprintf("%d-%s", snap.ServerID, snap.NodeName)
 		if g, ok := groupMap[key]; !ok {
 			g = &seriesGroup{
-				NodeID:   s.NodeID,
-				NodeName: s.NodeName,
-				Server:   s.ServerName,
+				NodeID:   snap.NodeID,
+				NodeName: snap.NodeName,
+				Server:   snap.ServerName,
 				Data:     make([]seriesPoint, 0),
 			}
 			groupMap[key] = g
 			groupKeys = append(groupKeys, key)
 		}
-		// 快照已经是增量值（每个报告周期的流量），直接作为数据点
+		totalTraffic := float64(snap.TotalDL + snap.TotalUL)
+		speed := totalTraffic / snapshotIntervalSeconds // bytes/s
 		groupMap[key].Data = append(groupMap[key].Data, seriesPoint{
-			Time:    s.Timestamp.Format("01-02 15:04"),
-			Traffic: s.TotalDL + s.TotalUL,
+			Time:  snap.Timestamp.Format("15:04:05"),
+			Speed: speed,
 		})
 	}
 

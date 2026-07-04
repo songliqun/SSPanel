@@ -457,10 +457,7 @@
                 </div>
                 <el-table :data="getAllClients(ib)" border size="small" style="width: 100%">
                   <el-table-column type="index" label="#" width="40" />
-                  <el-table-column label="Email" min-width="140">
-                    <template #default="{ row }">{{ row.email || '-' }}</template>
-                  </el-table-column>
-                  <el-table-column label="ID (UUID / Password)" min-width="240">
+                  <el-table-column label="ID (UUID / Password)" min-width="360">
                     <template #default="{ row }">
                       <span class="mono" :title="row.id">{{ row.id || '-' }}</span>
                     </template>
@@ -498,8 +495,8 @@
             <div class="traffic-overview-body">
               <el-table :data="nodeResult.users" border size="small" style="width: 100%">
                 <el-table-column type="index" label="#" width="40" />
-                <el-table-column label="Email / 标识" min-width="200">
-                  <template #default="{ row }">{{ row.email }}</template>
+                <el-table-column label="用户 UUID" min-width="200">
+                  <template #default="{ row }">{{ row.userUuid || row.email }}</template>
                 </el-table-column>
                 <el-table-column label="上行流量" width="140">
                   <template #default="{ row }">

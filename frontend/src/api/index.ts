@@ -3,9 +3,9 @@ import request from './request'
 // 认证 API
 export const authAPI = {
   login: (data: { username: string; password: string }) => request.post('/auth/login', data),
-  register: (data: { username: string; password: string; email: string }) => request.post('/auth/register', data),
+  register: (data: { username: string; password: string }) => request.post('/auth/register', data),
   getProfile: () => request.get('/user/profile'),
-  updateProfile: (data: { email: string }) => request.put('/user/profile', data),
+  updateProfile: (data: { uuid?: string }) => request.put('/user/profile', data),
   changePassword: (data: { old_password: string; new_password: string }) => request.post('/user/change-password', data),
   // 普通用户个人接口
   getMyNodes: () => request.get('/user/nodes'),
@@ -45,6 +45,7 @@ export const userAPI = {
   batchSetNodes: (id: number, data: { nodeIds: number[] }) => request.put(`/users/${id}/nodes`, data),
   subscriptionUrl: (id: number) => request.get(`/users/${id}/subscription-url`),
   resetTraffic: (id: number) => request.post(`/users/${id}/reset-traffic`),
+  resetUuid: (id: number) => request.post(`/users/${id}/reset-uuid`),
 }
 
 // 统计 API

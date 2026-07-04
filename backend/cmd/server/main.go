@@ -227,6 +227,7 @@ func setupRouter(cfg *config.Config, authService *services.AuthService) *gin.Eng
 		admin.GET("/users/:id/nodes", services.NewUserService().ListUserNodes)
 		admin.PUT("/users/:id/nodes", services.NewUserService().BatchSetUserNodes)
 		admin.POST("/users/:id/reset-traffic", services.NewUserService().ResetUserTraffic)
+		admin.POST("/users/:id/reset-uuid", services.NewUserService().ResetUserUUID)
 		admin.GET("/users/:id/subscription-url", subscriptionService.GetUserSubscriptionURL)
 
 		// Xray API服务管理路由

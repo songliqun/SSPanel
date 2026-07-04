@@ -106,6 +106,15 @@ function formatTraffic(value: number | string): string {
   return val.toFixed(2) + ' ' + units[i]
 }
 
+function formatSpeed(bytesPerSec: number): string {
+  if (isNaN(bytesPerSec) || bytesPerSec <= 0) return '0 B/s'
+  const k = 1024
+  const units = ['B/s', 'KB/s', 'MB/s', 'GB/s', 'TB/s']
+  const i = Math.max(0, Math.min(Math.floor(Math.log(bytesPerSec) / Math.log(k)), units.length - 1))
+  const val = bytesPerSec / Math.pow(k, i)
+  return val.toFixed(2) + ' ' + units[i]
+}
+
 const stats = ref<OverviewStats>({
   totalUsers: 0,
   totalServers: 0,
@@ -121,7 +130,7 @@ let refreshTimer: ReturnType<typeof setInterval> | null = null
 
 interface TimelinePoint {
   time: string
-  traffic: number
+  speed: number // bytes/s，后端计算的速率值
 }
 
 interface TimelineSeries {
@@ -150,57 +159,35 @@ async function loadTrafficTimeline() {
   }
 }
 
-// 降采样：当数据点过多时，按时间窗口聚合（求和），减少渲染压力
-// 使用求和而非最大值，确保每个时间桶内的流量总量准确
-function downsampleData(data: TimelinePoint[], maxPoints: number): TimelinePoint[] {
-  if (data.length <= maxPoints) return data
-  const bucketSize = Math.ceil(data.length / maxPoints)
-  const result: TimelinePoint[] = []
-  for (let i = 0; i < data.length; i += bucketSize) {
-    let sumTraffic = 0
-    let time = data[i].time
-    for (let j = i; j < Math.min(i + bucketSize, data.length); j++) {
-      sumTraffic += data[j].traffic
-    }
-    result.push({ time, traffic: sumTraffic })
-  }
-  return result
-}
-
 function renderChart(seriesList: TimelineSeries[]) {
   if (!chartInstance) return
 
   const colorPalette = ['#5470c6', '#91cc75', '#fac858', '#ee6666', '#73c0de', '#3ba272', '#fc8452', '#9a60b4']
 
-  // 收集所有原始时间点（格式：MM-DD HH:MM）
+  // 收集所有原始时间点（格式：HH:mm:ss，原始快照数据）
   const rawTimeSet = new Set<string>()
   seriesList.forEach(s => s.data.forEach(p => rawTimeSet.add(p.time)))
-  const rawTimes = Array.from(rawTimeSet).sort()
+  const times = Array.from(rawTimeSet).sort()
 
-  if (rawTimes.length === 0) {
+  if (times.length === 0) {
     chartInstance.clear()
     return
   }
 
-  // 使用稀疏时间轴（只包含有数据的时间点），避免生成 1440 个密集点
-  const times = rawTimes
-
-  // 单条曲线最多 500 个点，超出时降采样（后端快照缓冲后数据量已大幅减少）
-  const maxPoints = 500
-
+  // 直接使用原始快照数据，无需降采样（~864个点 ECharts 可轻松渲染）
   const series: EChartsOption['series'] = []
   seriesList.forEach((s, idx) => {
     const color = colorPalette[idx % colorPalette.length]
-    // 降采样后按稀疏时间轴对齐数据，缺失点显示 0
-    const sampled = downsampleData(s.data, maxPoints)
-    const sampledMap = new Map(sampled.map(p => [p.time, p.traffic]))
-    const data = times.map(ts => sampledMap.get(ts) ?? 0)
+    // 将节点数据按时间轴对齐，缺失点用 null（ECharts 会自动断线处理）
+    const dataMap = new Map(s.data.map(p => [p.time, p.speed]))
+    const data = times.map(ts => dataMap.get(ts) ?? null)
 
     series.push({
       name: `${s.server} - ${s.nodeName}`,
       type: 'line',
       data,
       smooth: true,
+      connectNulls: true,
       symbol: 'none',
       lineStyle: { color, width: 2 },
       areaStyle: {
@@ -219,7 +206,7 @@ function renderChart(seriesList: TimelineSeries[]) {
         let tip = `<b>${params[0].axisValue}</b><br/>`
         params.forEach((p: any) => {
           if (p.value !== null && p.value !== undefined && p.value > 0) {
-            tip += `${p.marker} ${p.seriesName}: ${formatTraffic(p.value)}<br/>`
+            tip += `${p.marker} ${p.seriesName}: ${formatSpeed(p.value)}<br/>`
           }
         })
         return tip
@@ -249,16 +236,9 @@ function renderChart(seriesList: TimelineSeries[]) {
     },
     yAxis: {
       type: 'value',
+      name: '速度 (bytes/s)',
       axisLabel: {
-        formatter: (val: any) => {
-          const n = parseFloat(String(val ?? '0'))
-          if (isNaN(n) || n <= 0) return '0 B'
-          if (n >= 1024 * 1024 * 1024 * 1024) return (n / (1024 * 1024 * 1024 * 1024)).toFixed(2) + ' TB'
-          if (n >= 1024 * 1024 * 1024) return (n / (1024 * 1024 * 1024)).toFixed(2) + ' GB'
-          if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(2) + ' MB'
-          if (n >= 1024) return (n / 1024).toFixed(2) + ' KB'
-          return n.toFixed(2) + ' B'
-        },
+        formatter: (val: any) => formatSpeed(parseFloat(String(val ?? '0'))),
       },
     },
     series,

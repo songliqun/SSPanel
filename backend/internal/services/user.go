@@ -74,7 +74,6 @@ func (s *UserService) CreateUser(c *gin.Context) {
 	user := models.User{
 		Username:       req.Username,
 		Password:       req.Password,
-		Email:          req.Email,
 		UUID:           req.UUID,
 		Role:           req.Role,
 		IsActive:       req.IsActive,
@@ -113,7 +112,6 @@ func (s *UserService) UpdateUser(c *gin.Context) {
 
 	db := database.GetDB()
 	updates := map[string]interface{}{
-		"email":            req.Email,
 		"role":             req.Role,
 		"is_active":        req.IsActive,
 		"expires_at":       req.ExpiresAt,
@@ -156,7 +154,55 @@ func (s *UserService) ListMyNodes(c *gin.Context) {
 	var nodeUsers []models.NodeUser
 	db.Preload("Node").Where("user_id = ?", userID).Find(&nodeUsers)
 
-	c.JSON(200, nodeUsers)
+	// 收集需要查询的前置节点 ID，并补充 parentNodeName 到返回数据中
+	parentNodeIDs := make(map[uint]bool)
+	for _, nu := range nodeUsers {
+		if nu.UseParent && nu.Node != nil && nu.Node.ParentNodeId > 0 {
+			parentNodeIDs[nu.Node.ParentNodeId] = true
+		}
+	}
+
+	var parentNodeNameMap map[uint]string
+	if len(parentNodeIDs) > 0 {
+		var ids []uint
+		for id := range parentNodeIDs {
+			ids = append(ids, id)
+		}
+		var parentNodes []models.Node
+		db.Select("id, name").Where("id IN ?", ids).Find(&parentNodes)
+		parentNodeNameMap = make(map[uint]string)
+		for _, pn := range parentNodes {
+			parentNodeNameMap[pn.ID] = pn.Name
+		}
+	}
+
+	// 构建返回数据：NodeUser + parentNodeName
+	result := make([]gin.H, 0, len(nodeUsers))
+	for _, nu := range nodeUsers {
+		item := gin.H{
+			"id":        nu.ID,
+			"nodeId":    nu.NodeID,
+			"userId":    nu.UserID,
+			"uuid":      nu.UUID,
+			"sort":      nu.Sort,
+			"enable":    nu.Enable,
+			"flow":      nu.Flow,
+			"useParent": nu.UseParent,
+			"node":      nu.Node,
+		}
+		if nu.UseParent && nu.Node != nil {
+			if nu.Node.ParentNodeType == "group" {
+				item["parentNodeName"] = "♻️ 中间节点"
+			} else if nu.Node.ParentNodeId > 0 {
+				if name, ok := parentNodeNameMap[nu.Node.ParentNodeId]; ok {
+					item["parentNodeName"] = name
+				}
+			}
+		}
+		result = append(result, item)
+	}
+
+	c.JSON(200, result)
 }
 
 // ListUserNodes 获取用户已分配的节点列表（带节点详情，管理员专用）
@@ -174,7 +220,6 @@ func (s *UserService) ListUserNodes(c *gin.Context) {
 type CreateUserRequest struct {
 	Username       string  `json:"username"`
 	Password       string  `json:"password"`
-	Email          string  `json:"email"`
 	UUID           string  `json:"uuid"`
 	Role           string  `json:"role"`
 	IsActive       bool    `json:"isActive"`
@@ -185,7 +230,6 @@ type CreateUserRequest struct {
 
 // UpdateUserRequest 更新用户请求体（避免直接绑定 models.User 导致 time.Time 解析失败）
 type UpdateUserRequest struct {
-	Email          string `json:"email"`
 	Role           string `json:"role"`
 	IsActive       bool   `json:"isActive"`
 	ExpiresAt      string `json:"expiresAt"`
@@ -196,7 +240,7 @@ type UpdateUserRequest struct {
 
 // BatchSetUserNodesRequest 批量设置用户节点请求体
 type BatchSetUserNodesRequest struct {
-	NodeIDs []uint `json:"nodeIds" binding:"required"`
+	NodeIDs []int `json:"nodeIds" binding:"required"` // 正数=直接访问, 负数=通过前置节点访问（链式代理）
 }
 
 // BatchSetUserNodes 批量设置用户可访问的节点
@@ -223,12 +267,23 @@ func (s *UserService) BatchSetUserNodes(c *gin.Context) {
 		return
 	}
 
+	// 收集所有需要同步的节点 ID（去重）
+	syncNodeIDs := make(map[uint]bool)
+
 	db.Transaction(func(tx *gorm.DB) error {
 		// 删除旧的节点关联
 		tx.Where("user_id = ?", userID).Delete(&models.NodeUser{})
 
 		// 批量创建新的节点关联
-		for _, nodeID := range req.NodeIDs {
+		for _, nodeIDInt := range req.NodeIDs {
+			useParent := nodeIDInt < 0
+			nodeID := uint(nodeIDInt)
+			if useParent {
+				nodeID = uint(-nodeIDInt)
+			}
+
+			syncNodeIDs[nodeID] = true
+
 			// 检查节点是否存在
 			var node models.Node
 			if err := tx.First(&node, nodeID).Error; err != nil {
@@ -236,20 +291,21 @@ func (s *UserService) BatchSetUserNodes(c *gin.Context) {
 			}
 
 			nu := models.NodeUser{
-				NodeID: nodeID,
-				UserID: uint(userID),
-				Email:  user.Email,
-				Enable: true,
-				Flow:   node.Flow, // 继承节点的 flow
+				NodeID:    nodeID,
+				UserID:    uint(userID),
+				UUID:      user.UUID, // 作为 Xray User.Email 写入节点配置
+				Enable:    true,
+				Flow:      node.Flow, // 继承节点的 flow
+				UseParent: useParent,
 			}
 			tx.Create(&nu)
 		}
 		return nil
 	})
 
-	// 同步到 Xray
+	// 同步到 Xray（只同步直接访问的节点，链式代理不影响 Xray 配置）
 	xrayService := NewXrayAPIService()
-	for _, nodeID := range req.NodeIDs {
+	for nodeID := range syncNodeIDs {
 		if err := xrayService.SyncNodeUsersByID(nodeID); err != nil {
 			c.JSON(200, gin.H{
 				"message": "User nodes updated but Xray sync failed",
@@ -276,4 +332,21 @@ func (s *UserService) ResetUserTraffic(c *gin.Context) {
 	db.Model(&models.User{}).Where("id = ?", id).Update("traffic_used", 0)
 
 	c.JSON(200, gin.H{"message": "User traffic reset successfully"})
+}
+
+// ResetUserUUID 后端生成新 UUID 并更新用户（避免前端本地生成，保证服务端权威）
+func (s *UserService) ResetUserUUID(c *gin.Context) {
+	id := c.Param("id")
+	db := database.GetDB()
+
+	var user models.User
+	if err := db.First(&user, id).Error; err != nil {
+		c.JSON(404, gin.H{"error": "User not found"})
+		return
+	}
+
+	newUUID := generateUUID()
+	db.Model(&models.User{}).Where("id = ?", id).Update("uuid", newUUID)
+
+	c.JSON(200, gin.H{"message": "User UUID reset successfully", "uuid": newUUID})
 }

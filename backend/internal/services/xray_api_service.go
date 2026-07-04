@@ -287,16 +287,16 @@ func (s *XrayAPIService) syncAllNodesToXray(client *XrayAPIClient, db *gorm.DB, 
 
 	// 获取入站详细信息，用于精确获取每个入站的实际用户列表
 	inboundDetails, _ := client.ListInboundsDetail()
-	// tag -> 该入站中的用户 email 集合
+	// tag -> 该入站中的用户 UUID 集合
 	inboundUserMap := make(map[string]map[string]bool)
 	for _, ib := range inboundDetails {
 		users := make(map[string]bool)
 		if ib.Settings != nil {
 			for _, c := range ib.Settings.Clients {
-				users[c.Email] = true
+				users[c.UserUUID] = true
 			}
 			for _, c := range ib.Settings.Users {
-				users[c.Email] = true
+				users[c.UserUUID] = true
 			}
 		}
 		inboundUserMap[ib.Tag] = users
@@ -335,52 +335,52 @@ func (s *XrayAPIService) syncAllNodesToXray(client *XrayAPIClient, db *gorm.DB, 
 			}
 		}
 
-		// 构建 DB 中已启用用户的 email 集合（Xray 以 email 标识用户）
-		dbEmailSet := make(map[string]bool)
+		// 构建 DB 中已启用用户的 UUID 集合（Xray 以 UUID 作为唯一标识，避免同邮箱用户冲突）
+		dbUUIDSet := make(map[string]bool)
 		for _, u := range enabledUsers {
-			if _, ok := userUUIDMap[u.UserID]; ok {
-				dbEmailSet[u.Email] = true
+			if userUUID, ok := userUUIDMap[u.UserID]; ok {
+				dbUUIDSet[userUUID] = true
 			}
 		}
 
 		xrayUsers := inboundUserMap[inboundTag]
 
-		// 添加新用户
+		// 添加新用户（使用 UUID 作为 Xray Email 字段，保证唯一性）
 		for _, u := range enabledUsers {
 			userUUID, ok := userUUIDMap[u.UserID]
 			if !ok {
 				continue // 用户 UUID 为空，跳过
 			}
-			if !xrayUsers[u.Email] {
+			if !xrayUsers[userUUID] {
 				// 优先使用 NodeUser.Flow，若为空则回退到 Node.Flow
 				userFlow := u.Flow
 				if userFlow == "" {
 					userFlow = node.Flow
 				}
 				info := NodeUserInfo{
-					Email:     u.Email,
+					UserUUID:  userUUID,
 					ID:        userUUID,
 					Flow:      userFlow,
 					Protocol:  node.Protocol,
 					UserLevel: node.UserLevel,
 				}
 				if err := client.AlterInboundAddUser(inboundTag, info); err != nil {
-					log.Printf("[Sync] Failed to add user %s (%s) to %s: %v", u.Email, userUUID, inboundTag, err)
+					log.Printf("[Sync] Failed to add user %s (%s) to %s: %v", u.User.UUID, userUUID, inboundTag, err)
 				} else {
 					totalAdded++
-					xrayUsers[u.Email] = true
+					xrayUsers[userUUID] = true
 				}
 			}
 		}
 
 		// 删除多余用户（仅从当前入站移除）
-		for email := range xrayUsers {
-			if !dbEmailSet[email] {
-				if err := client.AlterInboundRemoveUser(inboundTag, email); err != nil {
-					log.Printf("[Sync] Failed to remove user %s from %s: %v", email, inboundTag, err)
+		for uuid := range xrayUsers {
+			if !dbUUIDSet[uuid] {
+				if err := client.AlterInboundRemoveUser(inboundTag, uuid); err != nil {
+					log.Printf("[Sync] Failed to remove user %s from %s: %v", uuid, inboundTag, err)
 				} else {
 					totalRemoved++
-					delete(xrayUsers, email)
+					delete(xrayUsers, uuid)
 				}
 			}
 		}
@@ -660,10 +660,10 @@ func (s *XrayAPIService) syncNodeUsers(client *XrayAPIClient, node models.Node) 
 	for _, ib := range details {
 		if ib.Tag == inboundTag && ib.Settings != nil {
 			for _, c := range ib.Settings.Clients {
-				existingSet[c.Email] = true
+				existingSet[c.UserUUID] = true
 			}
 			for _, c := range ib.Settings.Users {
-				existingSet[c.Email] = true
+				existingSet[c.UserUUID] = true
 			}
 		}
 	}
@@ -674,21 +674,21 @@ func (s *XrayAPIService) syncNodeUsers(client *XrayAPIClient, node models.Node) 
 		if !ok {
 			continue // 用户 UUID 为空，跳过
 		}
-		if !existingSet[u.Email] {
+		if !existingSet[userUUID] {
 			// 优先使用 NodeUser.Flow，若为空则回退到 Node.Flow
 			userFlow := u.Flow
 			if userFlow == "" {
 				userFlow = node.Flow
 			}
 			info := NodeUserInfo{
-				Email:     u.Email,
+				UserUUID:  userUUID,
 				ID:        userUUID,
 				Flow:      userFlow,
 				Protocol:  node.Protocol,
 				UserLevel: node.UserLevel,
 			}
 			if err := client.AlterInboundAddUser(inboundTag, info); err != nil {
-				log.Printf("[SyncUsers] Failed to add %s (%s) to %s: %v", u.Email, userUUID, inboundTag, err)
+				log.Printf("[SyncUsers] Failed to add %s (%s) to %s: %v", u.User.UUID, userUUID, inboundTag, err)
 			} else {
 				added++
 			}
@@ -769,25 +769,32 @@ func (s *XrayAPIService) GetServiceTraffic(c *gin.Context) {
 		return
 	}
 
-	// 获取该服务的所有节点用户
+	// 获取该服务的所有节点用户的 UUID（Xray 以 UUID 作为 user identifier）
 	var nodes []models.Node
 	db.Where("server_id = ?", id).Find(&nodes)
 
-	var emails []string
+	uuidSet := make(map[string]bool)
 	for _, node := range nodes {
-		var users []models.NodeUser
-		db.Where("node_id = ?", node.ID).Find(&users)
-		for _, user := range users {
-			emails = append(emails, user.Email)
+		var nodeUsers []models.NodeUser
+		db.Select("uuid").Where("node_id = ?", node.ID).Find(&nodeUsers)
+		for _, nu := range nodeUsers {
+			if nu.UUID != "" {
+				uuidSet[nu.UUID] = true
+			}
 		}
 	}
 
-	if len(emails) == 0 {
+	var uuids []string
+	for uuid := range uuidSet {
+		uuids = append(uuids, uuid)
+	}
+
+	if len(uuids) == 0 {
 		c.JSON(200, gin.H{"traffic": []interface{}{}})
 		return
 	}
 
-	// 获取所有用户流量
+	// 获取所有用户流量（Xray API 返回的是全部用户，无需传入 UUID 列表）
 	traffic, err := client.GetAllUserTraffic(false)
 	if err != nil {
 		c.JSON(200, gin.H{
@@ -807,7 +814,7 @@ func (s *XrayAPIService) GetServiceTraffic(c *gin.Context) {
 // ResetServiceTraffic 重置服务流量统计
 func (s *XrayAPIService) ResetServiceTraffic(c *gin.Context) {
 	id := c.Param("id")
-	email := c.Query("email")
+	uuid := c.Query("uuid") // 用户 UUID，对应 Xray User.Email
 
 	db := database.GetDB()
 
@@ -840,8 +847,8 @@ func (s *XrayAPIService) ResetServiceTraffic(c *gin.Context) {
 		})
 	}
 
-	if email != "" {
-		c.JSON(200, gin.H{"message": fmt.Sprintf("Traffic reset for user: %s (Xray 不支持按用户重置，已重置所有用户流量)", email)})
+	if uuid != "" {
+		c.JSON(200, gin.H{"message": fmt.Sprintf("Traffic reset for user: %s (Xray 不支持按用户重置，已重置所有用户流量)", uuid)})
 	} else {
 		c.JSON(200, gin.H{"message": "All traffic reset successfully"})
 	}

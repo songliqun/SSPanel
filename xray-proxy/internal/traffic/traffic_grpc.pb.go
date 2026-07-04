@@ -2,7 +2,7 @@
 // versions:
 // - protoc-gen-go-grpc v1.6.2
 // - protoc             v3.21.12
-// source: internal/traffic/traffic.proto
+// source: xray-proxy/internal/traffic/traffic.proto
 
 package traffic
 
@@ -124,5 +124,5 @@ var TrafficService_ServiceDesc = grpc.ServiceDesc{
 			ServerStreams: true,
 		},
 	},
-	Metadata: "internal/traffic/traffic.proto",
+	Metadata: "xray-proxy/internal/traffic/traffic.proto",
 }

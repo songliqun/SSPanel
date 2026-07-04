@@ -413,8 +413,8 @@ func (c *TrafficStreamClient) receiveLoop() {
 	}
 }
 
-// snapshotFlushInterval 快照缓冲刷盘间隔
-const snapshotFlushInterval = 30 * time.Second
+// snapshotFlushInterval 快照缓冲刷盘间隔（10秒级粒度，避免单点累积过多流量导致图表尖峰）
+const snapshotFlushInterval = 10 * time.Second
 
 // processReport 处理流量报告（累加到数据库或初始全量同步）
 // 当 Delta == -1 时，表示这是初始全量同步消息，DeltaUp/DeltaDown 为累计值而非增量
@@ -432,14 +432,15 @@ func (c *TrafficStreamClient) processReport(report *trafficmsg.TrafficReport) {
 
 	err := db.Transaction(func(tx *gorm.DB) error {
 		// 1. 处理 per-user delta：更新用户流量
+			// d.UserUuid 即用户 UUID，对应数据库 users.uuid / node_users.uuid
 		for _, d := range report.Deltas {
-			if d.Delta <= 0 || d.Email == "" || d.InboundTag != "" {
+			if d.Delta <= 0 || d.UserUuid == "" || d.InboundTag != "" {
 				continue
 			}
-			if err := tx.Exec("UPDATE users SET traffic_used = traffic_used + ? WHERE email = ?", d.Delta, d.Email).Error; err != nil {
+			if err := tx.Exec("UPDATE users SET traffic_used = traffic_used + ? WHERE uuid = ?", d.Delta, d.UserUuid).Error; err != nil {
 				return err
 			}
-			log.Printf("[TrafficStream] [%s] %s 增量: %s", c.server.Name, d.Email, FormatTraffic(d.Delta))
+			log.Printf("[TrafficStream] [%s] %s 增量: %s", c.server.Name, d.UserUuid, FormatTraffic(d.Delta))
 		}
 
 		// 2. 处理 per-inbound delta：累加到缓冲区（后续由 flushSnapshots 定期写库）
@@ -515,6 +516,7 @@ func (c *TrafficStreamClient) flushSnapshots(tx *gorm.DB) error {
 // 使用 MAX(DB值, Xray累计值) 防止 Xray 重启后计数器归零导致历史流量被覆盖
 func (c *TrafficStreamClient) processInitialSync(report *trafficmsg.TrafficReport, db *gorm.DB) {
 	err := db.Transaction(func(tx *gorm.DB) error {
+		// d.UserUuid 即用户 UUID，对应数据库 users.uuid / node_users.uuid
 		for _, d := range report.Deltas {
 			cumulative := d.DeltaUp + d.DeltaDown
 			if cumulative <= 0 {
@@ -523,11 +525,11 @@ func (c *TrafficStreamClient) processInitialSync(report *trafficmsg.TrafficRepor
 			// 使用 MAX 取较大值：
 			// - 正常情况：Xray 累计值 > DB 值（DB 未追上），更新为 Xray 值
 			// - Xray 重启归零：DB 值 > Xray 累计值（DB 已累加更多），保留 DB 值不回退
-			result := tx.Exec("UPDATE users SET traffic_used = MAX(traffic_used, ?) WHERE email = ?", cumulative, d.Email)
+			result := tx.Exec("UPDATE users SET traffic_used = MAX(traffic_used, ?) WHERE uuid = ?", cumulative, d.UserUuid)
 			if result.Error != nil {
 				return result.Error
 			}
-			log.Printf("[TrafficStream] [%s] 初始同步 %s: %s (累计, MAX防回退)", c.server.Name, d.Email, FormatTraffic(cumulative))
+			log.Printf("[TrafficStream] [%s] 初始同步 %s: %s (累计, MAX防回退)", c.server.Name, d.UserUuid, FormatTraffic(cumulative))
 		}
 		return nil
 	})
@@ -545,52 +547,54 @@ func (c *TrafficStreamClient) processInitialSync(report *trafficmsg.TrafficRepor
 
 // checkOverLimit 检查用户流量是否超限（在独立 goroutine 中执行）
 func (c *TrafficStreamClient) checkOverLimit(db *gorm.DB, deltas []*trafficmsg.TrafficDelta) {
-	emailSet := make(map[string]bool)
+	uuidSet := make(map[string]bool)
 	for _, d := range deltas {
-		if d.Delta > 0 {
-			emailSet[d.Email] = true
+		if d.Delta > 0 && d.UserUuid != "" {
+			uuidSet[d.UserUuid] = true // d.UserUuid 即用户 UUID
 		}
 	}
 
-	if len(emailSet) == 0 {
+	if len(uuidSet) == 0 {
 		return
 	}
 
 	var userLimits []struct {
-		Email        string
+		UUID         string
 		TrafficLimit int64
 		TrafficUsed  int64
 		IsActive     bool
 		ExpiresAt    time.Time
 	}
-	emails := make([]string, 0, len(emailSet))
-	for email := range emailSet {
-		emails = append(emails, email)
+	uuids := make([]string, 0, len(uuidSet))
+	for uuid := range uuidSet {
+		uuids = append(uuids, uuid)
 	}
-	db.Model(&models.User{}).Select("email, traffic_limit, traffic_used, is_active, expires_at").Where("email IN (?)", emails).Find(&userLimits)
+	db.Model(&models.User{}).Select("uuid, traffic_limit, traffic_used, is_active, expires_at").Where("uuid IN (?)", uuids).Find(&userLimits)
 
 	for _, ul := range userLimits {
 		if ul.TrafficLimit <= 0 || !ul.IsActive {
 			continue
 		}
 		if ul.TrafficUsed > ul.TrafficLimit {
-			log.Printf("[TrafficStream] 用户 %s 流量超限: %s / %s", ul.Email, FormatTraffic(ul.TrafficUsed), FormatTraffic(ul.TrafficLimit))
+			log.Printf("[TrafficStream] 用户 %s 流量超限: %s / %s", ul.UUID, FormatTraffic(ul.TrafficUsed), FormatTraffic(ul.TrafficLimit))
 
 			// 更新 User.IsActive 为 false，保持与 NodeUser.enable 一致
-			db.Model(&models.User{}).Where("email = ?", ul.Email).Update("is_active", false)
+			db.Model(&models.User{}).Where("uuid = ?", ul.UUID).Update("is_active", false)
 
 			// 检查过期时间：已过期用户也禁用
 			if !ul.ExpiresAt.IsZero() && time.Now().After(ul.ExpiresAt) {
-				log.Printf("[TrafficStream] 用户 %s 已过期 (%s)，禁用", ul.Email, ul.ExpiresAt.Format("2006-01-02"))
+				log.Printf("[TrafficStream] 用户 %s 已过期 (%s)，禁用", ul.UUID, ul.ExpiresAt.Format("2006-01-02"))
 			}
 
-			// 禁用该用户在当前服务器下所有启用的 NodeUser
+			// 禁用该用户在当前服务器下所有启用的 NodeUser（通过 NodeUser.uuid 匹配）
 			var nodes []models.Node
 			db.Where("server_id = ?", c.server.ID).Find(&nodes)
 
 			for _, node := range nodes {
+				// 先查出该 UUID 对应的 NodeUser（通过 uuid 字段）
 				var nus []models.NodeUser
-				db.Where("node_id = ? AND email = ? AND enable = ?", node.ID, ul.Email, true).Preload("User").Find(&nus)
+				db.Joins("JOIN users ON users.id = node_users.user_id").
+					Where("node_users.node_id = ? AND users.uuid = ? AND node_users.enable = ?", node.ID, ul.UUID, true).Find(&nus)
 
 				for _, nu := range nus {
 					db.Model(&models.NodeUser{}).Where("id = ?", nu.ID).Update("enable", false)
@@ -606,10 +610,11 @@ func (c *TrafficStreamClient) checkOverLimit(db *gorm.DB, deltas []*trafficmsg.T
 						log.Printf("[TrafficStream] 获取 Xray 客户端失败: %v", err)
 						continue
 					}
-					if err := client.AlterInboundRemoveUser(inboundTag, nu.Email); err != nil {
-						log.Printf("[TrafficStream] 从 Xray 移除超限用户 %s@%s 失败: %v", ul.Email, inboundTag, err)
+					// Xray User.Email 即用户 UUID，用该值做 RemoveUser
+					if err := client.AlterInboundRemoveUser(inboundTag, ul.UUID); err != nil {
+						log.Printf("[TrafficStream] 从 Xray 移除超限用户 %s@%s 失败: %v", ul.UUID, inboundTag, err)
 					} else {
-						log.Printf("[TrafficStream] 已从 Xray 移除超限用户 %s@%s", ul.Email, inboundTag)
+						log.Printf("[TrafficStream] 已从 Xray 移除超限用户 %s@%s", ul.UUID, inboundTag)
 					}
 				}
 			}
