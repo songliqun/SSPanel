@@ -95,6 +95,13 @@ func NewMonitor(cfg MonitorConfig) *Monitor {
 	return m
 }
 
+// NewGRPCServer 创建流量服务的 gRPC Server（Monitor 作为服务实现注册）
+func NewGRPCServer(m *Monitor) *grpc.Server {
+	s := grpc.NewServer()
+	RegisterTrafficServiceServer(s, m)
+	return s
+}
+
 // Start 启动流量监控后台任务
 func (m *Monitor) Start() {
 	log.Printf("[TrafficMonitor] 已启动，轮询间隔 %v，gRPC 流式推送模式", m.interval)

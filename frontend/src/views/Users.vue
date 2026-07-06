@@ -83,6 +83,9 @@
         <el-form-item label="免费节点" v-if="isEdit">
           <el-switch v-model="form.enableFreeNode" />
         </el-form-item>
+        <el-form-item label="路由器模式" v-if="isEdit">
+          <el-switch v-model="form.routerMode" />
+        </el-form-item>
         <el-form-item label="到期时间">
           <el-date-picker
             v-model="form.expiresAt"
@@ -151,6 +154,7 @@ const form = reactive({
   role: 'user',
   isActive: true,
   enableFreeNode: false,
+  routerMode: false,
   expiresAt: '',
   trafficLimit: 0,
 })
@@ -212,6 +216,7 @@ function showAddDialog() {
     role: 'user',
     isActive: true,
     enableFreeNode: false,
+    routerMode: false,
     expiresAt: '',
     trafficLimit: 0,
   })
@@ -231,6 +236,7 @@ async function showEditDialog(row: any) {
     role: row.role,
     isActive: row.isActive,
     enableFreeNode: row.enableFreeNode !== false,
+    routerMode: row.routerMode === true,
     expiresAt: row.expiresAt ? row.expiresAt.split('T')[0] : '',
     trafficLimit: trafficLimitGB,
   })

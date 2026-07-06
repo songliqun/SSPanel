@@ -98,6 +98,7 @@ proxy-groups:
       - 🚀 节点选择
 {{node_name}}
 rule-providers:
+#==================>>Route<<==================
   reject:
     type: http
     behavior: domain
@@ -105,6 +106,7 @@ rule-providers:
     path: ./ruleset/reject.yaml
     interval: 86400
 
+#==================>>Route<<==================
   icloud:
     type: http
     behavior: domain
@@ -133,6 +135,7 @@ rule-providers:
     path: ./ruleset/proxy.yaml
     interval: 86400
 
+#==================>>Route<<==================
   direct:
     type: http
     behavior: domain
@@ -140,6 +143,7 @@ rule-providers:
     path: ./ruleset/direct.yaml
     interval: 86400
 
+#==================>>Route<<==================
   private:
     type: http
     behavior: domain
@@ -222,12 +226,16 @@ rules:
   - RULE-SET,SteamCN,🎯 全球直连,no-resolve
   - RULE-SET,TikTok,🚀 节点选择,no-resolve
   - RULE-SET,GitHub,😺 GitHub,no-resolve
+#==================>>Route<<==================
   - RULE-SET,reject,🛑 全球拦截
+#==================>>Route<<==================
   - RULE-SET,icloud,🍎 苹果服务
   - RULE-SET,apple,🍎 苹果服务
   - RULE-SET,google,📢 谷歌FCM
   - RULE-SET,proxy,🚀 节点选择
+#==================>>Route<<==================
   - RULE-SET,direct,🎯 全球直连
+#==================>>Route<<==================
   - RULE-SET,private,🎯 全球直连
   - RULE-SET,gfw,🚀 节点选择
   - RULE-SET,tld-not-cn,🚀 节点选择

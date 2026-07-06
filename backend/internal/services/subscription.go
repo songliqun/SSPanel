@@ -53,12 +53,14 @@ func (s *SubscriptionService) GetSubscriptionByToken(c *gin.Context) {
 	}
 
 	enableFreeNode := true
+	routerMode := false
 	var user *models.User
 	if len(nodeUsers) > 0 && nodeUsers[0].User != nil {
 		enableFreeNode = nodeUsers[0].User.EnableFreeNode
+		routerMode = nodeUsers[0].User.RouterMode
 		user = nodeUsers[0].User
 	}
-	config, err := buildClashConfig(nodeUsers, enableFreeNode)
+	config, err := buildClashConfig(nodeUsers, enableFreeNode, routerMode)
 	if err != nil {
 		c.String(500, "Failed to load subscription template: "+err.Error())
 		return
@@ -164,7 +166,7 @@ func buildSubscriptionURL(c *gin.Context, token string) string {
 	return fmt.Sprintf("%s://%s/sub/%s", scheme, host, token)
 }
 
-func buildClashConfig(nodeUsers []models.NodeUser, enableFreeNode bool) (string, error) {
+func buildClashConfig(nodeUsers []models.NodeUser, enableFreeNode bool, routerMode bool) (string, error) {
 	var nodeInfoBuilder strings.Builder
 	var plainNames []string    // 不带前置节点的普通节点名
 	var dialerNames []string   // 带前置节点的链式代理名
@@ -271,6 +273,17 @@ func buildClashConfig(nodeUsers []models.NodeUser, enableFreeNode bool) (string,
 		config = stripFreeNodeSections(config)
 	}
 
+	// 根据用户路由器模式决定是否去除 Route 模块（rule-providers + rules）
+	if routerMode {
+		config = stripRouteSections(config)
+		// 移除了 rules 后，Clash 在 Rule 模式下无法路由流量。
+		// 改为 Global 模式：所有流量走 proxy-groups 的第一个代理。
+		config = strings.ReplaceAll(config, "mode: Rule", "mode: Global")
+	}
+
+	// 始终移除 Route 标记注释行（无论路由器模式开关状态）
+	config = stripRouteComments(config)
+
 	return config, nil
 }
 
@@ -334,6 +347,52 @@ func stripFreeNodeComments(config string) string {
 		}
 		result = append(result, line)
 	}
+	return strings.Join(result, "\n")
+}
+
+// stripRouteComments 移除所有 Route 标记注释行（无论路由器模式开关状态）
+func stripRouteComments(config string) string {
+	lines := strings.Split(config, "\n")
+	var result []string
+	for _, line := range lines {
+		if strings.Contains(line, "#==================>>Route<<==================") {
+			continue
+		}
+		result = append(result, line)
+	}
+	return strings.Join(result, "\n")
+}
+
+// routeMarker 用于标记需要移除的 Route 内容行（与 FreeNode 一样成对使用）
+const routeMarker = "#==================>>Route<<=================="
+
+// stripRouteSections 基于 #==================>>Route<<================== 标记，
+// 采用"包裹式"删除：两个 marker 之间的所有内容被删除。
+// 逻辑与 FreeNode 的 inFreeNodeGroup 完全一致——marker 成对出现，
+// 第一个开启丢弃模式，第二个关闭丢弃模式。
+func stripRouteSections(config string) string {
+	lines := strings.Split(config, "\n")
+	var result []string
+
+	inStrip := false // 是否在两个 marker 之间（包裹区域内）
+
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+
+		// 遇到 Route 标记 → 切换丢弃状态，跳过该标记行本身
+		if trimmed == routeMarker {
+			inStrip = !inStrip
+			continue
+		}
+
+		// 在包裹区域内 → 丢弃该行
+		if inStrip {
+			continue
+		}
+
+		result = append(result, line)
+	}
+
 	return strings.Join(result, "\n")
 }
 

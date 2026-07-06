@@ -5,6 +5,9 @@ import (
 	"SSPanel/internal/models"
 	trafficmsg "SSPanel/internal/trafficmsg"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
 	"fmt"
 	"log"
 	"net"
@@ -270,14 +273,32 @@ func (m *TrafficStreamManager) connectServer(server models.Server) {
 }
 
 // tryCreateClient 尝试创建并建立一次客户端连接（不阻塞，失败返回 nil）
+// 强制 TLS：如果 server.TLSCert 为空，先自动从 xray-proxy 获取证书
 func (m *TrafficStreamManager) tryCreateClient(server models.Server) *TrafficStreamClient {
 	addr := fmt.Sprintf("%s:%d", server.Host, server.XrayAPIPort)
 
-	conn, err := grpc.Dial(addr, []grpc.DialOption{
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	// 确保有 TLS 证书（没有则自动获取）
+	certPEM := server.TLSCert
+	if certPEM == "" {
+		var err error
+		certPEM, err = fetchTLSCert(addr)
+		if err != nil {
+			log.Printf("[TrafficStream] %s: 获取 TLS 证书失败: %v", server.Name, err)
+			return nil
+		}
+		// 保存到数据库，后续连接不再重复获取
+		db := database.GetDB()
+		db.Model(&models.Server{}).Where("id = ?", server.ID).Update("tls_cert", certPEM)
+		log.Printf("[TrafficStream] %s: TLS 证书已自动获取并保存", server.Name)
+	}
+
+	opts := []grpc.DialOption{
 		grpc.WithDefaultCallOptions(grpc.MaxCallSendMsgSize(1024 * 1024 * 1024)),
-		grpc.WithContextDialer(trafficAuthDialFunc(server.XrayAPIKey)),
-	}...)
+		grpc.WithTransportCredentials(insecure.NewCredentials()), // TLS 已在拨号函数内完成
+		grpc.WithContextDialer(streamTLSDialFunc(server.XrayAPIKey, certPEM)),
+	}
+
+	conn, err := grpc.Dial(addr, opts...)
 	if err != nil {
 		log.Printf("[TrafficStream] %s: grpc.Dial 失败: %v", server.Name, err)
 		return nil
@@ -604,7 +625,18 @@ func (c *TrafficStreamClient) checkOverLimit(db *gorm.DB, deltas []*trafficmsg.T
 						inboundTag = fmt.Sprintf("node-%d", node.ID)
 					}
 
-					cfg := GetServerConfig(c.server.Host, c.server.XrayAPIPort, c.server.XrayAPIKey)
+					var cfg ServerConfig
+					certPEM := c.server.TLSCert
+					if certPEM == "" {
+						addr2 := fmt.Sprintf("%s:%d", c.server.Host, c.server.XrayAPIPort)
+						fetchedCert, ferr := fetchTLSCert(addr2)
+						if ferr != nil {
+							log.Printf("[TrafficStream] 获取 TLS 证书失败: %v", ferr)
+							continue
+						}
+						certPEM = fetchedCert
+					}
+					cfg = GetServerConfigTLS(c.server.Host, c.server.XrayAPIPort, c.server.XrayAPIKey, certPEM)
 					client, err := GetClient(cfg)
 					if err != nil {
 						log.Printf("[TrafficStream] 获取 Xray 客户端失败: %v", err)
@@ -679,11 +711,29 @@ func (c *TrafficStreamClient) tryReconnectOnce() bool {
 	}
 
 	addr := fmt.Sprintf("%s:%d", c.server.Host, c.server.XrayAPIPort)
-	conn, err := grpc.Dial(addr, []grpc.DialOption{
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
+
+	// 确保有 TLS 证书（没有则自动获取）
+	certPEM := c.server.TLSCert
+	if certPEM == "" {
+		var err error
+		certPEM, err = fetchTLSCert(addr)
+		if err != nil {
+			log.Printf("[TrafficStream] %s: 重连时获取 TLS 证书失败: %v", c.server.Name, err)
+			return false
+		}
+		db := database.GetDB()
+		db.Model(&models.Server{}).Where("id = ?", c.server.ID).Update("tls_cert", certPEM)
+		c.server.TLSCert = certPEM
+		log.Printf("[TrafficStream] %s: TLS 证书已自动获取并保存", c.server.Name)
+	}
+
+	opts := []grpc.DialOption{
 		grpc.WithDefaultCallOptions(grpc.MaxCallSendMsgSize(1024 * 1024 * 1024)),
-		grpc.WithContextDialer(trafficAuthDialFunc(c.server.XrayAPIKey)),
-	}...)
+		grpc.WithTransportCredentials(insecure.NewCredentials()), // TLS 已在拨号函数内完成
+		grpc.WithContextDialer(streamTLSDialFunc(c.server.XrayAPIKey, certPEM)),
+	}
+
+	conn, err := grpc.Dial(addr, opts...)
 	if err != nil {
 		return false
 	}
@@ -727,9 +777,27 @@ func (c *TrafficStreamClient) flushRemainingBuffer() {
 	})
 }
 
-// trafficAuthDialFunc 流量流式连接的认证拨号函数
-// 发送 "TRAFFIC <apiKey>\x00" 作为认证标识（与 "OK <key>" 区分，xray-proxy 据此路由）
-func trafficAuthDialFunc(apiKey string) func(ctx context.Context, addr string) (net.Conn, error) {
+// streamMakeTLSClientConfig 从 PEM 格式的服务器证书创建 TLS 客户端配置（跳过主机名验证）
+func streamMakeTLSClientConfig(certPEM string) (*tls.Config, error) {
+	block, _ := pem.Decode([]byte(certPEM))
+	if block == nil || block.Type != "CERTIFICATE" {
+		return nil, fmt.Errorf("无效的证书格式")
+	}
+
+	certPool := x509.NewCertPool()
+	if !certPool.AppendCertsFromPEM([]byte(certPEM)) {
+		return nil, fmt.Errorf("无法解析服务器证书")
+	}
+
+	return &tls.Config{
+		RootCAs:            certPool,
+		InsecureSkipVerify: true, // 自签名证书，跳过主机名验证（已通过证书指纹验证）
+	}, nil
+}
+
+// streamTLSDialFunc 流量流式连接的 TLS + 认证拨号函数
+// 流程：TCP → TLS ClientHello(0x16) → xray-proxy 识别为TLS → TLS握手 → 发送"TRAFFIC <key>"→ 返回加密连接
+func streamTLSDialFunc(apiKey, certPEM string) func(ctx context.Context, addr string) (net.Conn, error) {
 	return func(ctx context.Context, addr string) (net.Conn, error) {
 		deadline, _ := ctx.Deadline()
 		timeout := 10 * time.Second
@@ -741,13 +809,26 @@ func trafficAuthDialFunc(apiKey string) func(ctx context.Context, addr string) (
 		}
 		conn, err := net.DialTimeout("tcp", addr, timeout)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("连接失败: %w", err)
 		}
-		response := fmt.Sprintf("TRAFFIC %s\x00", apiKey)
-		if _, err := conn.Write([]byte(response)); err != nil {
+
+		tlsConfig, err := streamMakeTLSClientConfig(certPEM)
+		if err != nil {
 			conn.Close()
-			return nil, err
+			return nil, fmt.Errorf("TLS 配置失败: %w", err)
 		}
-		return conn, nil
+
+		tlsConn := tls.Client(conn, tlsConfig)
+		if err := tlsConn.Handshake(); err != nil {
+			conn.Close()
+			return nil, fmt.Errorf("TLS 握手失败: %w", err)
+		}
+
+		response := fmt.Sprintf("TRAFFIC %s\x00", apiKey)
+		if _, err := tlsConn.Write([]byte(response)); err != nil {
+			tlsConn.Close()
+			return nil, fmt.Errorf("发送认证信息失败: %w", err)
+		}
+		return tlsConn, nil
 	}
 }

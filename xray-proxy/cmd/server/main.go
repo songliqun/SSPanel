@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/tls"
 	"flag"
 	"fmt"
 	"log"
@@ -14,12 +15,12 @@ import (
 	"time"
 
 	"xray-proxy/data"
+	"xray-proxy/internal/certgen"
 	"xray-proxy/internal/config"
 	"xray-proxy/internal/embed"
 	"xray-proxy/internal/proxy"
 	"xray-proxy/internal/traffic"
 	"xray-proxy/internal/xray"
-	"google.golang.org/grpc"
 )
 
 var (
@@ -101,23 +102,38 @@ func main() {
 		log.Fatalf("[Fatal] xray API 端口就绪超时: %v", err)
 	}
 
+	// 创建流量流式 gRPC Server（供 Panel 侧连接）
+	trafficGRPCServer := traffic.NewGRPCServer(trafficMonitor)
+
 	// 启动流量监控（在代理之前，确保监控在 Xray 就绪后开始）
 	trafficMonitor.Start()
 	trafficMonitor.OnXrayStatusChanged(true)
 
 	log.Println("[Info] xray 已就绪，启动代理...")
 
-	// 创建流量流式 gRPC 服务器（复用 10086 端口，通过方法名路由）
-	trafficGRPC := grpc.NewServer()
-	traffic.RegisterTrafficServiceServer(trafficGRPC, trafficMonitor)
+	// 生成或加载 TLS 证书（用于 gRPC 全链路加密）
+	certPath := filepath.Join(*dataDir, "tls", "server.crt")
+	keyPath := filepath.Join(*dataDir, "tls", "server.key")
+	certPEM, keyPEM, err := certgen.Generate(certPath, keyPath)
+	if err != nil {
+		log.Fatalf("[Fatal] 生成 TLS 证书失败: %v", err)
+	}
+
+	if _, err := tls.X509KeyPair(certPEM, keyPEM); err != nil {
+		log.Fatalf("[Fatal] 加载 TLS 密钥对失败: %v", err)
+	}
+
+	log.Printf("[Info] TLS 证书已就绪 (cert=%s, key=%s)", certPath, keyPath)
 
 	// 创建并启动统一代理服务器（gRPC 中转 + HTTP 管理 + 流量流式服务）
 	srv := proxy.New(proxy.ServerConfig{
-		ListenAddr:   cfg.Listen,
-		UpstreamAddr: cfg.XrayAPIAddr(),
-		APIKey:       cfg.APIKey,
-		XrayMgr:      xrayMgr,
-		TrafficServer: trafficGRPC,
+		ListenAddr:     cfg.Listen,
+		UpstreamAddr:   cfg.XrayAPIAddr(),
+		APIKey:         cfg.APIKey,
+		XrayMgr:        xrayMgr,
+		TrafficServer:  trafficGRPCServer,
+		TLSCertPEM:     certPEM,
+		TLSKeyPEM:      keyPEM,
 	})
 
 	if err := srv.Start(); err != nil {

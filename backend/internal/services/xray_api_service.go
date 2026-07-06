@@ -92,7 +92,7 @@ func (s *XrayAPIService) UpdateService(c *gin.Context) {
 	// 同步刷新流量流式连接
 	if idUint, err := strconv.ParseUint(id, 10, 64); err == nil {
 		if req.IsEnabled {
-			ReconnectServer(uint(idUint))
+			go ReconnectServer(uint(idUint))  // 异步重连，不阻塞API响应
 		} else {
 			RemoveServer(uint(idUint))
 		}

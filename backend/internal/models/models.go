@@ -19,6 +19,7 @@ type User struct {
 	TrafficLimit    int64          `gorm:"default:0" json:"trafficLimit"`
 	TrafficUsed     int64          `gorm:"default:0" json:"trafficUsed"`
 	EnableFreeNode  bool           `gorm:"default:false" json:"enableFreeNode"`
+	RouterMode      bool           `gorm:"default:false" json:"routerMode"`
 	SubscriptionURL string         `gorm:"size:500" json:"subscriptionUrl"`
 	Nodes           []Node         `gorm:"foreignKey:OwnerID" json:"nodes,omitempty"`
 	CreatedAt       time.Time      `json:"createdAt"`
@@ -36,6 +37,7 @@ type Server struct {
 	IsEnabled   bool           `gorm:"default:true" json:"isEnabled"`
 	IsOnline    bool           `gorm:"default:false" json:"isOnline"`
 	Description string         `gorm:"size:500" json:"description"`
+	TLSCert     string         `gorm:"type:text;column:tls_cert" json:"tlsCert,omitempty"` // xray-proxy 的 TLS 公钥证书 PEM
 	Nodes       []Node         `gorm:"foreignKey:ServerID" json:"nodes,omitempty"`
 	CreatedAt   time.Time      `json:"createdAt"`
 	UpdatedAt   time.Time      `json:"updatedAt"`

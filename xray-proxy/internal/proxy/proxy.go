@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -61,6 +62,8 @@ type Server struct {
 	xrayMgr        *xray.Manager
 	startTime      time.Time
 	trafficServer  *grpc.Server
+	tlsConfig      *tls.Config
+	tlsCertPEM     []byte
 }
 
 type ServerConfig struct {
@@ -70,10 +73,12 @@ type ServerConfig struct {
 	MaxConnections int
 	XrayMgr        *xray.Manager
 	TrafficServer  *grpc.Server
+	TLSCertPEM     []byte // TLS 公钥证书 PEM（用于 gRPC 加密）
+	TLSKeyPEM      []byte // TLS 私钥 PEM（用于 gRPC 加密）
 }
 
 func New(cfg ServerConfig) *Server {
-	return &Server{
+	s := &Server{
 		listenAddr:     cfg.ListenAddr,
 		upstreamAddr:   cfg.UpstreamAddr,
 		auth:           NewSimpleAuth(cfg.APIKey),
@@ -82,7 +87,23 @@ func New(cfg ServerConfig) *Server {
 		xrayMgr:        cfg.XrayMgr,
 		startTime:      time.Now(),
 		trafficServer:  cfg.TrafficServer,
+		tlsCertPEM:     cfg.TLSCertPEM,
 	}
+
+	// 从 PEM 数据创建 TLS 配置
+	if len(cfg.TLSCertPEM) > 0 && len(cfg.TLSKeyPEM) > 0 {
+		cert, err := tls.X509KeyPair(cfg.TLSCertPEM, cfg.TLSKeyPEM)
+		if err != nil {
+			log.Printf("[Warn] 加载 TLS 密钥对失败: %v", err)
+		} else {
+			s.tlsConfig = &tls.Config{
+				Certificates: []tls.Certificate{cert},
+				MinVersion:   tls.VersionTLS12,
+			}
+		}
+	}
+
+	return s
 }
 
 func (s *Server) Start() error {
@@ -140,9 +161,73 @@ func (s *Server) acceptLoop() {
 			s.decConn()
 			continue
 		}
-		go s.authAndDispatch(conn)
+		go s.routeConnection(conn)
 	}
 	log.Println("[Info] 代理已停止")
+}
+
+// routeConnection 根据连接首字节判断连接类型并路由到对应处理函数
+// - 0x16 (TLS ClientHello) → TLS 加密通道（gRPC API + 流量流式）
+// - HTTP 方法开头 → HTTP 管理接口
+func (s *Server) routeConnection(raw net.Conn) {
+	defer func() {
+		raw.Close()
+		s.decConn()
+	}()
+
+	// 设置短暂超时，快速判断连接类型
+	_ = raw.SetReadDeadline(time.Now().Add(3 * time.Second))
+	firstByte := make([]byte, 1)
+	n, err := raw.Read(firstByte)
+	raw.SetReadDeadline(time.Time{})
+
+	if err != nil || n == 0 {
+		log.Printf("[Warn] 读取连接类型标记失败 %s: %v", raw.RemoteAddr(), err)
+		return
+	}
+
+	// TLS ClientHello 首字节为 0x16 (ContentType Handshake)
+	if firstByte[0] == 0x16 {
+		s.handleTLSConnection(&preReadConn{Conn: raw, Buffer: bytes.NewBuffer(firstByte[:n])})
+		return
+	}
+
+	// HTTP 管理接口：再读取一些字节判断是否为 HTTP 方法
+	extra := make([]byte, 7) // GET/POST/HEAD/PUT = 3-4 chars + space
+	m, _ := raw.Read(extra)
+	buf := append(firstByte[:n], extra[:m]...)
+
+	if isHTTPMethod(buf) {
+		wrapped := &preReadConn{Conn: raw, Buffer: bytes.NewBuffer(buf)}
+		s.handleHTTP(wrapped, bufio.NewReader(wrapped))
+		return
+	}
+
+	log.Printf("[Warn] 未知连接类型 %s (首字节: 0x%02x)", raw.RemoteAddr(), firstByte[0])
+}
+
+// preReadConn 将已读取的字节与 net.Conn 结合，使后续 Read 优先返回预读数据
+type preReadConn struct {
+	net.Conn
+	*bytes.Buffer
+	readDone bool
+}
+
+func (c *preReadConn) Read(p []byte) (int, error) {
+	if !c.readDone && c.Buffer != nil && c.Buffer.Len() > 0 {
+		n, _ := c.Buffer.Read(p)
+		if c.Buffer.Len() == 0 {
+			c.readDone = true
+		}
+		return n, nil
+	}
+	c.readDone = true
+	return c.Conn.Read(p)
+}
+
+// Write 显式委托给底层 net.Conn，消除与 bytes.Buffer.Write 的歧义
+func (c *preReadConn) Write(p []byte) (int, error) {
+	return c.Conn.Write(p)
 }
 
 // authAndDispatch 先做认证（解决客户端-服务端等待死锁），再分发到 gRPC 中继
@@ -199,6 +284,35 @@ func isTrafficPrefix(token []byte) bool {
 	return bytes.Equal(token, []byte("TRAFFIC"))
 }
 
+// handleTLSConnection 处理 TLS 加密连接
+// 客户端先发送 TLS ClientHello，服务端用 tls.Server 解包后继续原有认证流程
+func (s *Server) handleTLSConnection(raw net.Conn) {
+	if s.tlsConfig == nil {
+		log.Printf("[Warn] TLS 未配置，拒绝加密连接: %s", raw.RemoteAddr())
+		return
+	}
+
+	tlsConn := tls.Server(raw, s.tlsConfig)
+	if err := tlsConn.Handshake(); err != nil {
+		log.Printf("[Warn] TLS 握手失败 %s: %v", raw.RemoteAddr(), err)
+		return
+	}
+	defer tlsConn.Close()
+
+	log.Printf("[Info] TLS 连接已建立: %s (cipher=%s, version=%d)", raw.RemoteAddr(), tlsCipherName(tlsConn.ConnectionState().CipherSuite), tlsConn.ConnectionState().Version)
+
+	s.authAndDispatch(tlsConn)
+}
+
+// tlsCipherName 返回 TLS 加密套件名称
+func tlsCipherName(id uint16) string {
+	name := tls.CipherSuiteName(id)
+	if name != "" {
+		return name
+	}
+	return fmt.Sprintf("unknown(%d)", id)
+}
+
 // dispatch 保留旧接口以兼容测试代码（仅内部 HTTP 管理请求使用）
 func (s *Server) dispatch(raw net.Conn) {
 	defer func() {
@@ -240,7 +354,10 @@ func (c *bufioReaderConn) Read(p []byte) (int, error) {
 }
 
 func isHTTPMethod(p []byte) bool {
-	s := strings.ToUpper(string(p))
+	if len(p) < 4 {
+		return false
+	}
+	s := strings.ToUpper(string(p[:4]))
 	return s == "GET " || s == "POST " || s == "PUT " || s == "HEAD "
 }
 
@@ -297,6 +414,7 @@ func (s *Server) matchRoute(method, path string) func(conn net.Conn, headers map
 	routes := []routeEntry{
 		{"GET", "/health", s.httpHealth},
 		{"GET", "/status", s.httpStatus},
+		{"GET", "/tls-cert", s.httpTLSCert},
 		{"POST", "/xray/restart", s.httpXrayRestart},
 		{"POST", "/xray/stop", s.httpXrayStop},
 		{"POST", "/xray/start", s.httpXrayStart},
@@ -384,6 +502,17 @@ func (s *Server) httpProxyStatus(conn net.Conn, _ map[string]string, _ url.Value
 		"running":            s.isRunning,
 		"active_connections": s.ActiveConnections(),
 	})
+}
+
+// httpTLSCert 返回 TLS 公钥证书（供 Panel 获取以建立加密连接）
+func (s *Server) httpTLSCert(conn net.Conn, _ map[string]string, _ url.Values, _ string) {
+	if len(s.tlsCertPEM) == 0 {
+		httpWriteError(conn, 503, "TLS not configured")
+		return
+	}
+	resp := fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: application/x-x509-ca-cert\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+		len(s.tlsCertPEM), s.tlsCertPEM)
+	conn.Write([]byte(resp))
 }
 
 // httpWriteJSON 写入 JSON HTTP 响应

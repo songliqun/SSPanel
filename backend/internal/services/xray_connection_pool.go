@@ -2,6 +2,7 @@ package services
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"log"
 	"sync"
@@ -35,10 +36,11 @@ type pooledClient struct {
 }
 
 type ServerConfig struct {
-	Host    string
-	Port    int
-	APIKey  string
-	Timeout int
+	Host     string
+	Port     int
+	APIKey   string
+	TLSCert  string // xray-proxy TLS 公钥证书 PEM（可选，为空时使用非加密连接）
+	Timeout  int
 }
 
 // 全局连接池实例
@@ -173,13 +175,22 @@ func (p *ConnectionPool) newPooledClient(key string, cfg ServerConfig) (*pooledC
 
 	addr := fmt.Sprintf("%s:%d", cfg.Host, cfg.Port)
 
-	opts := []grpc.DialOption{
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithDefaultCallOptions(grpc.MaxCallSendMsgSize(1024 * 1024 * 1024)),
+	// 确保有 TLS 证书（没有则自动获取）
+	certPEM := cfg.TLSCert
+	if certPEM == "" {
+		var err error
+		certPEM, err = fetchTLSCert(addr)
+		if err != nil {
+			return nil, fmt.Errorf("获取 TLS 证书失败: %w", err)
+		}
+		log.Printf("[ConnectionPool] %s: TLS 证书已自动获取", addr)
+		cfg.TLSCert = certPEM // 更新配置，后续重连不再重复获取
 	}
 
-	if cfg.APIKey != "" {
-		opts = append(opts, grpc.WithContextDialer(poolAuthDialFunc(cfg.APIKey)))
+	opts := []grpc.DialOption{
+		grpc.WithDefaultCallOptions(grpc.MaxCallSendMsgSize(1024 * 1024 * 1024)),
+		grpc.WithTransportCredentials(insecure.NewCredentials()), // TLS 已在拨号函数内完成
+		grpc.WithContextDialer(poolTLSDialFunc(cfg.APIKey, certPEM)),
 	}
 
 	conn, err := grpc.Dial(addr, opts...)
@@ -297,8 +308,30 @@ func (p *ConnectionPool) checkHealth() {
 	}
 }
 
-// poolAuthDialFunc 连接池专用的认证拨号函数
-func poolAuthDialFunc(apiKey string) func(ctx context.Context, addr string) (stdnet.Conn, error) {
+// GetServerConfig 从 models.Server 构建 ServerConfig
+func GetServerConfig(host string, port int, apiKey string) ServerConfig {
+	return ServerConfig{
+		Host:    host,
+		Port:    port,
+		APIKey:  apiKey,
+		Timeout: 30,
+	}
+}
+
+// GetServerConfigTLS 从 models.Server 构建带 TLS 的 ServerConfig
+func GetServerConfigTLS(host string, port int, apiKey string, tlsCert string) ServerConfig {
+	return ServerConfig{
+		Host:    host,
+		Port:    port,
+		APIKey:  apiKey,
+		TLSCert: tlsCert,
+		Timeout: 30,
+	}
+}
+
+// poolTLSDialFunc 连接池专用的 TLS + 认证拨号函数
+// 流程：TCP → TLS 握手 → 发送认证标识 → 返回加密连接
+func poolTLSDialFunc(apiKey string, certPEM string) func(ctx context.Context, addr string) (stdnet.Conn, error) {
 	return func(ctx context.Context, addr string) (stdnet.Conn, error) {
 		deadline, _ := ctx.Deadline()
 		timeout := 10 * time.Second
@@ -308,25 +341,30 @@ func poolAuthDialFunc(apiKey string) func(ctx context.Context, addr string) (std
 				timeout = 10 * time.Second
 			}
 		}
+
 		conn, err := stdnet.DialTimeout("tcp", addr, timeout)
 		if err != nil {
-			return nil, fmt.Errorf("连接失败: %w", err)
+			return nil, fmt.Errorf("TCP连接失败: %w", err)
 		}
-		response := fmt.Sprintf("OK %s\x00", apiKey)
-		if _, err := conn.Write([]byte(response)); err != nil {
-			conn.Close()
-			return nil, fmt.Errorf("发送认证响应失败: %w", err)
-		}
-		return conn, nil
-	}
-}
 
-// GetServerConfig 从 models.Server 构建 ServerConfig
-func GetServerConfig(host string, port int, apiKey string) ServerConfig {
-	return ServerConfig{
-		Host:    host,
-		Port:    port,
-		APIKey:  apiKey,
-		Timeout: 30,
+		tlsConfig, err := makeTLSClientConfig(certPEM)
+		if err != nil {
+			conn.Close()
+			return nil, fmt.Errorf("构建TLS配置失败: %w", err)
+		}
+
+		tlsConn := tls.Client(conn, tlsConfig)
+		if err := tlsConn.Handshake(); err != nil {
+			conn.Close()
+			return nil, fmt.Errorf("TLS握手失败: %w", err)
+		}
+
+		authBytes := []byte(fmt.Sprintf("OK %s\x00", apiKey))
+		if _, err := tlsConn.Write(authBytes); err != nil {
+			tlsConn.Close()
+			return nil, fmt.Errorf("发送认证信息失败: %w", err)
+		}
+
+		return tlsConn, nil
 	}
 }

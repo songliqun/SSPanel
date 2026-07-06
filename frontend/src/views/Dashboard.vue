@@ -115,6 +115,58 @@ function formatSpeed(bytesPerSec: number): string {
   return val.toFixed(2) + ' ' + units[i]
 }
 
+/**
+ * 将原始（不均匀）时间序列插值为固定间隔的均匀数据点。
+ * 遇到超过 maxGapMs 的空档时 speed=NaN，用于在图表中断开连线，避免节点离线时画出虚假过渡线。
+ * @param data 原始数据点（必须已按 timestamp 升序排列）
+ * @param intervalMs 目标采样间隔（毫秒），默认 30 秒
+ * @param maxGapMs 最大允许的空档时间（毫秒），超过则断开，默认 5 分钟
+ */
+function interpolateTimeline(data: TimelinePoint[], intervalMs: number = 30_000, maxGapMs: number = 5 * 60_000): TimelinePoint[] {
+  if (data.length === 0) return []
+
+  const result: TimelinePoint[] = []
+  let ts = Math.floor(data[0].timestamp / intervalMs) * intervalMs
+  const endTs = data[data.length - 1].timestamp
+
+  let i = 0 // data 指针
+  while (ts <= endTs) {
+    // 前进指针到 data[i].timestamp >= ts
+    while (i < data.length - 1 && data[i + 1].timestamp <= ts) {
+      i++
+    }
+
+    const prev = data[i]
+    const next = i < data.length - 1 ? data[i + 1] : null
+
+    if (!next || ts > next.timestamp) {
+      // 已超出范围或无后续点，用最后一个已知值填充到末尾
+      result.push({ timestamp: ts, speed: prev.speed })
+    } else if (ts <= prev.timestamp && Math.abs(ts - prev.timestamp) < intervalMs / 2) {
+      // 正好落在已知点上（容差半个间隔）
+      result.push({ timestamp: ts, speed: prev.speed })
+    } else if (prev.timestamp > ts) {
+      // ts 在第一个数据点之前，用首个数据点填充
+      result.push({ timestamp: ts, speed: prev.speed })
+    } else {
+      const gap = next.timestamp - prev.timestamp
+      if (gap > maxGapMs) {
+        // 空档过大（节点离线），speed=NaN → ECharts 自动断线
+        result.push({ timestamp: ts, speed: NaN })
+      } else {
+        // 线性插值
+        const ratio = (ts - prev.timestamp) / gap
+        const speed = prev.speed + (next.speed - prev.speed) * ratio
+        result.push({ timestamp: ts, speed })
+      }
+    }
+
+    ts += intervalMs
+  }
+
+  return result
+}
+
 const stats = ref<OverviewStats>({
   totalUsers: 0,
   totalServers: 0,
@@ -128,9 +180,41 @@ const chartDataLoaded = ref(false)
 let chartInstance: echarts.ECharts | null = null
 let refreshTimer: ReturnType<typeof setInterval> | null = null
 
+// 浏览器缓存：页面刷新后恢复已有数据，只拉增量
+const TIMELINE_CACHE_KEY = 'dashboard_timeline_cache'
+
+interface TimelineCache {
+  lastFetchTime: number
+  series: TimelineSeries[]
+}
+
+function loadTimelineCache(): TimelineCache | null {
+  try {
+    const raw = localStorage.getItem(TIMELINE_CACHE_KEY)
+    if (!raw) return null
+    const cache: TimelineCache = JSON.parse(raw)
+    // 缓存超过24h视为过期，丢弃重新拉取
+    if (Date.now() - cache.lastFetchTime > 25 * 60 * 60 * 1000) {
+      localStorage.removeItem(TIMELINE_CACHE_KEY)
+      return null
+    }
+    return cache
+  } catch {
+    return null
+  }
+}
+
+function saveTimelineCache(cache: TimelineCache): void {
+  try {
+    localStorage.setItem(TIMELINE_CACHE_KEY, JSON.stringify(cache))
+  } catch {
+    // localStorage 满时静默忽略，不影响功能
+  }
+}
+
 interface TimelinePoint {
-  time: string
-  speed: number // bytes/s，后端计算的速率值
+  timestamp: number // Unix 毫秒（前端自动转本地时区）
+  speed: number     // bytes/s，后端计算的速率值
 }
 
 interface TimelineSeries {
@@ -140,54 +224,114 @@ interface TimelineSeries {
   data: TimelinePoint[]
 }
 
-async function loadTrafficTimeline() {
+// 从缓存恢复或初始化为空
+const cache = loadTimelineCache()
+let lastFetchTime = cache?.lastFetchTime ?? 0
+const timelineSeries = ref<TimelineSeries[]>(cache?.series ?? [])
+
+async function loadTrafficTimeline(isInitial: boolean = false) {
   try {
-    const timelineData = await statsAPI.getTrafficTimeline()
-    const series = (timelineData as any)?.series || []
-    const hasData = series.some((s: TimelineSeries) => s.data && s.data.length > 0)
-    if (hasData) {
+    const sinceTs = lastFetchTime || undefined
+    const timelineData = await statsAPI.getTrafficTimeline(sinceTs)
+    const newSeries = ((timelineData as any)?.series || []) as TimelineSeries[]
+
+    if (lastFetchTime === 0) {
+      // 首次加载（无缓存）：全量数据，记录最新时间戳
+      let maxTs = 0
+      newSeries.forEach((s: TimelineSeries) => s.data.forEach((p: TimelinePoint) => {
+        if (p.timestamp > maxTs) maxTs = p.timestamp
+      }))
+      lastFetchTime = maxTs
+
+      timelineSeries.value = newSeries
+    } else {
+      // 增量刷新：追加新数据到对应 series，移除超过24h的旧数据
+      const cutoff = Date.now() - 24 * 60 * 60 * 1000
+
+      newSeries.forEach((newS: TimelineSeries) => {
+        let target = timelineSeries.value.find(s => s.nodeId === newS.nodeId)
+        if (target) {
+          target.data.push(...newS.data)
+        } else {
+          const entry: TimelineSeries = { ...newS, data: [...newS.data] }
+          timelineSeries.value.push(entry)
+        }
+      })
+
+      // 过滤过期数据，按时间排序
+      timelineSeries.value.forEach((s: TimelineSeries) => {
+        s.data = s.data.filter((p: TimelinePoint) => p.timestamp >= cutoff).sort((a: TimelinePoint, b: TimelinePoint) => a.timestamp - b.timestamp)
+      })
+      timelineSeries.value = timelineSeries.value.filter((s: TimelineSeries) => s.data.length > 0)
+
+      // 更新最新时间戳
+      let maxTs = lastFetchTime
+      newSeries.forEach((s: TimelineSeries) => s.data.forEach((p: TimelinePoint) => {
+        if (p.timestamp > maxTs) maxTs = p.timestamp
+      }))
+      lastFetchTime = maxTs
+    }
+
+    // 写入缓存（包含最新时间戳 + 当前系列数据）
+    saveTimelineCache({ lastFetchTime, series: timelineSeries.value })
+
+    // 渲染图表
+    if (isInitial) {
       chartDataLoaded.value = true
       nextTick(() => {
         if (chartRef.value && !chartInstance) {
           chartInstance = echarts.init(chartRef.value)
         }
-        renderChart(series)
+        renderChart(timelineSeries.value)
       })
+    } else {
+      renderChart(timelineSeries.value)
     }
   } catch (error) {
     console.error('Failed to load traffic timeline:', error)
   }
 }
 
+
 function renderChart(seriesList: TimelineSeries[]) {
   if (!chartInstance) return
 
   const colorPalette = ['#5470c6', '#91cc75', '#fac858', '#ee6666', '#73c0de', '#3ba272', '#fc8452', '#9a60b4']
 
-  // 收集所有原始时间点（格式：HH:mm:ss，原始快照数据）
-  const rawTimeSet = new Set<string>()
-  seriesList.forEach(s => s.data.forEach(p => rawTimeSet.add(p.time)))
-  const times = Array.from(rawTimeSet).sort()
+  // 收集所有时间戳，确定 X 轴范围
+  let minTime = Infinity
+  let maxTime = -Infinity
+  seriesList.forEach(s => s.data.forEach(p => {
+    if (p.timestamp < minTime) minTime = p.timestamp
+    if (p.timestamp > maxTime) maxTime = p.timestamp
+  }))
 
-  if (times.length === 0) {
+  if (minTime === Infinity || maxTime === -Infinity) {
     chartInstance.clear()
     return
   }
 
-  // 直接使用原始快照数据，无需降采样（~864个点 ECharts 可轻松渲染）
+  // 构建 series：对原始数据做插值，生成均匀间隔的数据点后再传给 ECharts
   const series: EChartsOption['series'] = []
   seriesList.forEach((s, idx) => {
     const color = colorPalette[idx % colorPalette.length]
-    // 将节点数据按时间轴对齐，缺失点用 null（ECharts 会自动断线处理）
-    const dataMap = new Map(s.data.map(p => [p.time, p.speed]))
-    const data = times.map(ts => dataMap.get(ts) ?? null)
+    // 客户端线性插值：将不均匀的原始数据点 → 固定 30 秒间隔的均匀数据点
+    const interpolated = interpolateTimeline(s.data)
+    const data: Array<[number, number | null]> = []
+    for (const p of interpolated) {
+      if (Number.isNaN(p.speed)) {
+        // NaN → [timestamp, null]，ECharts 遇到 null 值自动断线
+        data.push([p.timestamp, null])
+      } else {
+        data.push([p.timestamp, p.speed])
+      }
+    }
 
     series.push({
       name: `${s.server} - ${s.nodeName}`,
       type: 'line',
       data,
       smooth: true,
-      connectNulls: true,
       symbol: 'none',
       lineStyle: { color, width: 2 },
       areaStyle: {
@@ -203,10 +347,11 @@ function renderChart(seriesList: TimelineSeries[]) {
       axisPointer: { type: 'cross' },
       formatter: (params: any) => {
         if (!Array.isArray(params)) return ''
-        let tip = `<b>${params[0].axisValue}</b><br/>`
+        const date = new Date(params[0].axisValue)
+        let tip = `<b>${date.toLocaleTimeString('zh-CN', { hour12: false })}</b><br/>`
         params.forEach((p: any) => {
-          if (p.value !== null && p.value !== undefined && p.value > 0) {
-            tip += `${p.marker} ${p.seriesName}: ${formatSpeed(p.value)}<br/>`
+          if (p.value !== null && p.value !== undefined && p.value[1] > 0) {
+            tip += `${p.marker} ${p.seriesName}: ${formatSpeed(p.value[1])}<br/>`
           }
         })
         return tip
@@ -224,14 +369,11 @@ function renderChart(seriesList: TimelineSeries[]) {
       containLabel: true,
     },
     xAxis: {
-      type: 'category',
-      data: times,
-      boundaryGap: false,
+      type: 'time',
+      min: minTime,
+      max: maxTime,
       axisLabel: {
-        // 根据时间点数量动态调整标签间隔
-        interval: times.length > 60 ? Math.floor(times.length / 12) : times.length > 20 ? 3 : 1,
-        rotate: times.length > 30 ? 30 : 0,
-        formatter: (val: string) => val,
+        formatter: (val: number) => new Date(val).toLocaleTimeString('zh-CN', { hour12: false }),
       },
     },
     yAxis: {
@@ -285,9 +427,22 @@ onMounted(async () => {
   }
 
   // 加载流量时间线数据
-  await loadTrafficTimeline()
+  if (timelineSeries.value.length > 0 && lastFetchTime > 0) {
+    // 有缓存：先渲染缓存（图表秒出），后台拉增量更新
+    chartDataLoaded.value = true
+    nextTick(() => {
+      if (chartRef.value && !chartInstance) {
+        chartInstance = echarts.init(chartRef.value)
+      }
+      renderChart(timelineSeries.value)
+    })
+    loadTrafficTimeline(false)
+  } else {
+    // 无缓存：拉取全量数据后渲染
+    await loadTrafficTimeline(true)
+  }
 
-  // 每 30 秒自动刷新流量图表数据
+  // 每 30 秒自动刷新流量图表数据（增量）
   refreshTimer = setInterval(loadTrafficTimeline, 30000)
 
   // 响应式窗口大小变化

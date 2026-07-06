@@ -53,7 +53,7 @@ export const statsAPI = {
   getOverview: () => request.get('/stats/overview'),
   getUserStats: () => request.get('/stats/users'),
   getNodeTraffic: () => request.get('/stats/node-traffic'),
-  getTrafficTimeline: () => request.get('/stats/traffic-timeline'),
+  getTrafficTimeline: (since?: number) => request.get('/stats/traffic-timeline', { params: since ? { since } : undefined }),
   getServerTraffic24h: () => request.get('/stats/server-traffic-24h'),
 }
 

@@ -68,24 +68,33 @@ type serverTrafficGroup struct {
 func (s *StatsService) GetTrafficTimeline(c *gin.Context) {
 	db := database.GetDB()
 	now := time.Now()
-	since := now.Add(-24 * time.Hour)
+	sinceTime := now.Add(-24 * time.Hour)
 
-	// 查询最近24小时的流量快照（快照已是增量值，不需要再做差值转换）
+	// 支持增量刷新：前端传入 since（Unix毫秒），只返回该时间之后的新快照
+	if sinceStr := c.Query("since"); sinceStr != "" {
+		var ms int64
+		fmt.Sscanf(sinceStr, "%d", &ms)
+		t := time.UnixMilli(ms)
+		if t.After(sinceTime) && t.Before(now) {
+			sinceTime = t
+		}
+	}
+
+	// 查询指定时间之后的流量快照（快照已是增量值，不需要再做差值转换）
 	var snapshots []models.TrafficSnapshot
-	db.Where("timestamp >= ?", since).Order("timestamp asc").Find(&snapshots)
+	db.Where("timestamp >= ?", sinceTime).Order("timestamp asc").Find(&snapshots)
 
 	if len(snapshots) == 0 {
 		c.JSON(200, gin.H{"series": []gin.H{}})
 		return
 	}
 
-	// 按节点分组，返回快照点给前端渲染
 	// speed = traffic / interval（interval=10s），单位 bytes/s
 	const snapshotIntervalSeconds = float64(10)
 
 	type seriesPoint struct {
-		Time  string  `json:"time"`
-		Speed float64 `json:"speed"` // bytes/s，由增量流量除以时间间隔得到
+		Timestamp int64   `json:"timestamp"` // Unix 毫秒（前端自动转本地时区）
+		Speed     float64 `json:"speed"`     // bytes/s，由增量流量除以时间间隔得到
 	}
 
 	type seriesGroup struct {
@@ -112,8 +121,8 @@ func (s *StatsService) GetTrafficTimeline(c *gin.Context) {
 		totalTraffic := float64(snap.TotalDL + snap.TotalUL)
 		speed := totalTraffic / snapshotIntervalSeconds // bytes/s
 		groupMap[key].Data = append(groupMap[key].Data, seriesPoint{
-			Time:  snap.Timestamp.Format("15:04:05"),
-			Speed: speed,
+			Timestamp: snap.Timestamp.UnixMilli(),
+			Speed:     speed,
 		})
 	}
 

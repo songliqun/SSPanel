@@ -82,7 +82,7 @@ func (s *ServerService) UpdateServer(c *gin.Context) {
 	// 服务器配置变更后刷新流量流式连接
 	if idUint, err := strconv.ParseUint(id, 10, 64); err == nil {
 		if req.IsEnabled {
-			ReconnectServer(uint(idUint))
+			go ReconnectServer(uint(idUint))  // 异步重连，不阻塞API响应
 		} else {
 			RemoveServer(uint(idUint))
 		}
@@ -131,6 +131,7 @@ func (s *ServerService) TestServerConnection(c *gin.Context) {
 		Port:    server.XrayAPIPort,
 		Timeout: 30,
 		APIKey:  server.XrayAPIKey,
+		TLSCert: server.TLSCert, // 有证书直接用，没有则自动获取
 	}
 
 	client, err := NewXrayAPIClient(apiConfig)
@@ -157,6 +158,18 @@ func (s *ServerService) TestServerConnection(c *gin.Context) {
 
 	// 更新服务器在线状态
 	db.Model(&server).Update("is_online", true)
+
+	// 如果服务器没有 TLS 证书，尝试获取并保存
+	if server.TLSCert == "" {
+		addr := fmt.Sprintf("%s:%d", server.Host, server.XrayAPIPort)
+		certPEM, err := fetchTLSCert(addr)
+		if err != nil {
+			log.Printf("[TestConnection] 获取 TLS 证书失败: %v（可稍后重试）", err)
+		} else {
+			db.Model(&server).Update("tls_cert", certPEM)
+			log.Printf("[TestConnection] TLS 证书已保存 (server=%s)", server.Name)
+		}
+	}
 
 	// 从 Xray stats API 获取实际运行中的用户和流量
 	// Xray 的 ListInbounds 不返回动态添加的用户，需要用 stats 来获取

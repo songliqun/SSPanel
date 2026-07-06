@@ -80,6 +80,7 @@ func (s *UserService) CreateUser(c *gin.Context) {
 		ExpiresAt:      expiresAt,
 		TrafficLimit:   req.TrafficLimit,
 		EnableFreeNode: req.EnableFreeNode,
+		RouterMode:     req.RouterMode,
 	}
 
 	db := database.GetDB()
@@ -117,12 +118,18 @@ func (s *UserService) UpdateUser(c *gin.Context) {
 		"expires_at":       req.ExpiresAt,
 		"traffic_limit":    req.TrafficLimit,
 		"enable_free_node": req.EnableFreeNode,
+		"router_mode":      req.RouterMode,
 	}
 	if req.EnableFreeNode != nil {
 		updates["enable_free_node"] = *req.EnableFreeNode
 	} else {
 		// 请求体未包含该字段时，从 map 移除避免覆盖
 		delete(updates, "enable_free_node")
+	}
+	if req.RouterMode != nil {
+		updates["router_mode"] = *req.RouterMode
+	} else {
+		delete(updates, "router_mode")
 	}
 	if req.UUID != "" {
 		updates["uuid"] = req.UUID
@@ -226,6 +233,7 @@ type CreateUserRequest struct {
 	ExpiresAt      string  `json:"expiresAt"`
 	TrafficLimit   int64   `json:"trafficLimit"`
 	EnableFreeNode bool    `json:"enableFreeNode"`
+	RouterMode     bool    `json:"routerMode"`
 }
 
 // UpdateUserRequest 更新用户请求体（避免直接绑定 models.User 导致 time.Time 解析失败）
@@ -236,6 +244,7 @@ type UpdateUserRequest struct {
 	TrafficLimit   int64  `json:"trafficLimit"`
 	UUID           string `json:"uuid"`
 	EnableFreeNode *bool  `json:"enableFreeNode,omitempty"`
+	RouterMode     *bool  `json:"routerMode,omitempty"`
 }
 
 // BatchSetUserNodesRequest 批量设置用户节点请求体
