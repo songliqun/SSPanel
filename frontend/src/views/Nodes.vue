@@ -58,7 +58,7 @@
                 <el-option label="VMess" value="vmess" />
                 <el-option label="VLESS" value="vless" />
                 <el-option label="Shadowsocks" value="shadowsocks" />
-                <el-option label="Shadowsocks 2022" value="shadowsocks_2022" />
+                <el-option label="Shadowsocks 2022" value="shadowsocks2022" />
                 <el-option label="Trojan" value="trojan" />
                 <el-option label="Hysteria" value="hysteria" />
               </el-select>
@@ -93,13 +93,14 @@
           <el-collapse-item :title="'传输层设置 (' + (form.transport || 'tcp').toUpperCase() + ')'" name="2">
             <el-form-item label="传输方式" prop="transport">
               <el-select v-model="form.transport" style="width: 100%">
-                <el-option label="TCP" value="tcp" />
-                <el-option label="WebSocket" value="ws" />
-                <el-option label="mkcp" value="mkcp" />
-                <el-option label="gRPC" value="grpc" />
-                <el-option label="HTTPUpgrade" value="httpupgrade" />
-                <el-option label="SplitHTTP" value="splithttp" />
-                <el-option label="Hysteria" value="hysteria" />
+                <!-- Hysteria 是独立协议而非传输层，仅 hysteria 协议可选，其余协议互斥 -->
+                <el-option label="TCP" value="tcp" v-if="form.protocol !== 'hysteria'" />
+                <el-option label="WebSocket" value="ws" v-if="form.protocol !== 'hysteria'" />
+                <el-option label="mkcp" value="mkcp" v-if="form.protocol !== 'hysteria'" />
+                <el-option label="gRPC" value="grpc" v-if="form.protocol !== 'hysteria'" />
+                <el-option label="HTTPUpgrade" value="httpupgrade" v-if="form.protocol !== 'hysteria'" />
+                <el-option label="SplitHTTP" value="splithttp" v-if="form.protocol !== 'hysteria'" />
+                <el-option label="Hysteria" value="hysteria" v-if="form.protocol === 'hysteria'" />
               </el-select>
             </el-form-item>
 
@@ -189,16 +190,13 @@
           <el-collapse-item :title="'TLS / 加密设置 (' + (form.streamSecurity || 'none') + ')'" name="3">
             <el-form-item label="流加密类型">
               <el-select v-model="form.streamSecurity" style="width: 100%">
-                <el-option label="无" value="none" />
-                <el-option label="TLS" value="tls" v-if="form.protocol !== 'shadowsocks' && form.protocol !== 'shadowsocks_2022' && form.protocol !== 'hysteria'" />
+                <el-option label="无" value="none" v-if="form.protocol !== 'trojan' && form.protocol !== 'hysteria'" />
+                <el-option label="TLS" value="tls" v-if="form.protocol !== 'shadowsocks' && form.protocol !== 'shadowsocks2022'" />
                 <el-option label="REALITY" value="reality" v-if="form.protocol === 'vless'" />
               </el-select>
             </el-form-item>
 
             <template v-if="form.streamSecurity === 'tls'">
-              <el-form-item label="SNI">
-                <el-input v-model="form.sni" placeholder="Server Name Indication" />
-              </el-form-item>
               <el-form-item label="Fingerprint">
                 <el-select v-model="form.fingerprint" placeholder="默认 chrome" style="width: 100%">
                   <el-option label="Chrome" value="chrome" />
@@ -218,6 +216,20 @@
               </el-form-item>
               <el-form-item label="Allow Insecure">
                 <el-switch v-model="form.allowInsecure" />
+              </el-form-item>
+              <el-form-item label="证书路径">
+                <el-input v-model="form.certPath" placeholder="/etc/xray/server.crt (Backend服务器上的路径)">
+                  <template #append>
+                    <el-button @click="pickFile('certPath')">上传证书</el-button>
+                  </template>
+                </el-input>
+              </el-form-item>
+              <el-form-item label="私钥路径">
+                <el-input v-model="form.keyPath" placeholder="/etc/xray/server.key (Backend服务器上的路径)">
+                  <template #append>
+                    <el-button @click="pickFile('keyPath')">上传私钥</el-button>
+                  </template>
+                </el-input>
               </el-form-item>
             </template>
 
@@ -296,10 +308,13 @@
                 </el-select>
               </el-form-item>
             </template>
-            <template v-if="form.protocol === 'shadowsocks_2022'">
+            <template v-if="form.protocol === 'shadowsocks2022'">
               <el-form-item label="加密方式">
-                <el-input value="2022-blake3-aes-128-gcm" disabled />
-                <span style="color: #999; font-size: 12px; margin-left: 8px">Shadowsocks 2022 使用固定加密方式，不可更改</span>
+                <el-select v-model="form.method" style="width: 100%">
+                  <el-option label="2022-blake3-aes-256-gcm" value="2022-blake3-aes-256-gcm" />
+                  <el-option label="2022-blake3-aes-128-gcm" value="2022-blake3-aes-128-gcm" />
+                  <el-option label="2022-blake3-chacha20-poly1305" value="2022-blake3-chacha20-poly1305" />
+                </el-select>
               </el-form-item>
             </template>
             <template v-if="form.protocol === 'trojan'">
@@ -320,13 +335,14 @@
         <el-button @click="dialogVisible = false">取消</el-button>
         <el-button type="primary" @click="submitForm" :loading="submitting">确定</el-button>
       </template>
+      <input ref="fileInput" type="file" style="display: none" @change="onFilePicked" />
     </el-dialog>
   </div>
 </template>
 
 <script setup lang="ts">
 import { ref, reactive, onMounted, watch, computed } from 'vue'
-import { nodeAPI, serverAPI } from '@/api'
+import { nodeAPI, serverAPI, certAPI } from '@/api'
 import request from '@/api/request'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import type { FormInstance, FormRules } from 'element-plus'
@@ -344,6 +360,8 @@ const dialogVisible = ref(false)
 const isEdit = ref(false)
 const editingId = ref(0)
 const submitting = ref(false)
+const fileInput = ref<HTMLInputElement>()
+const currentUploadField = ref<'certPath' | 'keyPath'>('certPath')
 
 const form = reactive({
   name: '',
@@ -375,7 +393,6 @@ const form = reactive({
   splitHTTPMode: '',
   splitHTTPHeaders: '',
   streamSecurity: 'none',
-  sni: '',
   fingerprint: 'chrome',
   alpn: ['h2', 'http/1.1'] as string[],
   allowInsecure: false,
@@ -386,6 +403,8 @@ const form = reactive({
   realityPrivateKey: '',
   realityPublicKey: '',
   realityServerNames: '',
+  certPath: '',
+  keyPath: '',
   sniffingEnabled: true,
   sniffingDestOverride: ['http', 'tls'] as string[],
   sniffingRouteOnly: true,
@@ -408,18 +427,42 @@ const formRef = ref<FormInstance>()
 watch(
   () => form.protocol,
   (proto) => {
+    // 互斥：Hysteria 传输仅 hysteria 协议支持，切到其它协议时清理残留的 hysteria 传输
+    if (proto !== 'hysteria' && form.transport === 'hysteria') {
+      form.transport = 'tcp'
+    }
     if (proto === 'vmess' && form.streamSecurity === 'reality') {
       form.streamSecurity = 'tls'
-    } else if (proto === 'shadowsocks' || proto === 'shadowsocks_2022' || proto === 'hysteria') {
+    } else if (proto === 'shadowsocks' || proto === 'shadowsocks2022') {
       form.streamSecurity = 'none'
+    } else if (proto === 'hysteria') {
+      // Hysteria 基于 QUIC/TLS，强制使用 TLS，证书在「TLS / 加密设置」中统一配置
+      form.streamSecurity = 'tls'
+      form.transport = 'hysteria'
+    } else if (proto === 'trojan') {
+      form.streamSecurity = 'tls'
     }
-    if (proto === 'vless') {
+    // vless 仅在有 TLS/REALITY 外层时才带 flow，无加密时 Flow 必须为空
+    if (proto === 'vless' && form.streamSecurity !== 'none') {
       form.flow = 'xtls-rprx-vision'
     } else {
       form.flow = ''
     }
-    if (proto === 'shadowsocks' || proto === 'shadowsocks_2022' || proto === 'hysteria') {
-      form.sni = ''
+    // 根据协议设置默认加密方式
+    if (proto === 'shadowsocks') {
+      form.method = 'aes-256-gcm'
+    } else if (proto === 'shadowsocks2022') {
+      form.method = '2022-blake3-aes-256-gcm'
+    }
+  }
+)
+
+// 流加密类型切到「无」时，同步清空 Flow（xtls-rprx-vision 必须有 TLS/REALITY 外层）
+watch(
+  () => form.streamSecurity,
+  (sec) => {
+    if (sec === 'none') {
+      form.flow = ''
     }
   }
 )
@@ -490,10 +533,11 @@ function resetForm() {
     splitHTTPMode: '',
     splitHTTPHeaders: '',
     streamSecurity: 'none',
-    sni: '',
     fingerprint: 'chrome',
     alpn: ['h2', 'http/1.1'],
     allowInsecure: false,
+    certPath: '',
+    keyPath: '',
     realityDest: '',
     realityXver: 0,
     realityShortId: '',
@@ -552,7 +596,6 @@ function showEditDialog(row: any) {
     splitHTTPMode: row.splitHTTPMode || '',
     splitHTTPHeaders: row.splitHTTPHeaders || '',
     streamSecurity: sec,
-    sni: row.sni || '',
     fingerprint: row.fingerprint || 'chrome',
     alpn: row.alpn ? (Array.isArray(row.alpn) ? row.alpn : row.alpn.split(',').map((s: string) => s.trim())) : ['h2', 'http/1.1'],
     allowInsecure: !!row.allowInsecure,
@@ -563,6 +606,8 @@ function showEditDialog(row: any) {
     realityPrivateKey: row.realityPrivateKey || '',
     realityPublicKey: row.realityPublicKey || '',
     realityServerNames: row.realityServerNames || '',
+    certPath: row.certPath || '',
+    keyPath: row.keyPath || '',
     sniffingEnabled: row.sniffingEnabled !== false,
     sniffingDestOverride: row.sniffingDestOverride
       ? (Array.isArray(row.sniffingDestOverride)
@@ -570,7 +615,7 @@ function showEditDialog(row: any) {
           : row.sniffingDestOverride.split(',').map((s: string) => s.trim()))
       : ['http', 'tls'],
     sniffingRouteOnly: row.sniffingRouteOnly !== false,
-    method: row.method || 'aes-256-gcm',
+    method: row.method || (row.protocol === 'shadowsocks2022' ? '2022-blake3-aes-256-gcm' : 'aes-256-gcm'),
     userLevel: row.userLevel || 0,
     flow: row.flow || '',
     parentNodeType: row.parentNodeType || '',
@@ -606,7 +651,6 @@ function prepareSubmitData(): any {
     hysteriaUdpIdleTimeout: form.hysteriaUdpIdleTimeout,
     splitHTTPMode: form.splitHTTPMode,
     splitHTTPHeaders: form.splitHTTPHeaders,
-    sni: form.sni,
     streamSecurity: form.streamSecurity,
     fingerprint: form.fingerprint,
     alpn: Array.isArray(form.alpn) ? form.alpn.join(',') : form.alpn,
@@ -618,6 +662,8 @@ function prepareSubmitData(): any {
     realityPrivateKey: form.realityPrivateKey,
     realityPublicKey: form.realityPublicKey,
     realityServerNames: form.realityServerNames,
+    certPath: form.certPath,
+    keyPath: form.keyPath,
     sniffingEnabled: form.sniffingEnabled,
     sniffingDestOverride: Array.isArray(form.sniffingDestOverride)
       ? form.sniffingDestOverride.join(',')
@@ -672,6 +718,33 @@ async function generateRealityKeys() {
     ElMessage.success('密钥对已生成')
   } catch (error) {
     console.error(error)
+  }
+}
+
+// 触发隐藏的文件选择框，记录当前要回填的字段（证书/私钥）
+function pickFile(field: 'certPath' | 'keyPath') {
+  currentUploadField.value = field
+  fileInput.value?.click()
+}
+
+// 选择文件后上传到 backend/ssl，并将返回路径自动填入对应输入框
+async function onFilePicked(e: Event) {
+  const target = e.target as HTMLInputElement
+  const file = target.files?.[0]
+  if (!file) return
+  const field = currentUploadField.value
+  const api = field === 'certPath' ? certAPI.uploadCert : certAPI.uploadKey
+  try {
+    const res: any = await api(file)
+    form[field] = res.path
+    // 域名由后端从证书（certPath）自动解析，前端不再展示 SNI 输入框
+    const domainTip = field === 'certPath' && res.domain ? `（证书域名：${res.domain}）` : ''
+    ElMessage.success('文件已上传，路径已自动填入' + domainTip)
+  } catch (error: any) {
+    const msg = error?.response?.data?.error || error?.message || '上传失败'
+    ElMessage.error(`上传失败: ${msg}`)
+  } finally {
+    target.value = ''
   }
 }
 

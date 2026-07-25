@@ -217,6 +217,9 @@ func setupRouter(cfg *config.Config, authService *services.AuthService) *gin.Eng
 		admin.DELETE("/nodes/:id", services.NewNodeService().DeleteNode)
 		admin.POST("/nodes/:id/toggle", services.NewNodeService().ToggleNode)
 		admin.POST("/nodes/generate-reality-keys", services.NewNodeService().GenerateX25519KeyPair)
+		// 证书/私钥上传（保存到 backend/ssl 目录）
+		admin.POST("/nodes/upload-cert", services.UploadCert)
+		admin.POST("/nodes/upload-key", services.UploadKey)
 
 		// 用户管理路由
 		admin.GET("/users", services.NewUserService().ListUsers)

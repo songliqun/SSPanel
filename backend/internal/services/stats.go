@@ -89,9 +89,6 @@ func (s *StatsService) GetTrafficTimeline(c *gin.Context) {
 		return
 	}
 
-	// speed = traffic / interval（interval=10s），单位 bytes/s
-	const snapshotIntervalSeconds = float64(10)
-
 	type seriesPoint struct {
 		Timestamp int64   `json:"timestamp"` // Unix 毫秒（前端自动转本地时区）
 		Speed     float64 `json:"speed"`     // bytes/s，由增量流量除以时间间隔得到
@@ -108,7 +105,8 @@ func (s *StatsService) GetTrafficTimeline(c *gin.Context) {
 	var groupKeys []string                     // 保持顺序
 	for _, snap := range snapshots {
 		key := fmt.Sprintf("%d-%s", snap.ServerID, snap.NodeName)
-		if g, ok := groupMap[key]; !ok {
+		g, ok := groupMap[key]
+		if !ok {
 			g = &seriesGroup{
 				NodeID:   snap.NodeID,
 				NodeName: snap.NodeName,
@@ -118,10 +116,22 @@ func (s *StatsService) GetTrafficTimeline(c *gin.Context) {
 			groupMap[key] = g
 			groupKeys = append(groupKeys, key)
 		}
+		ts := snap.Timestamp.UnixMilli()
 		totalTraffic := float64(snap.TotalDL + snap.TotalUL)
-		speed := totalTraffic / snapshotIntervalSeconds // bytes/s
-		groupMap[key].Data = append(groupMap[key].Data, seriesPoint{
-			Timestamp: snap.Timestamp.UnixMilli(),
+
+		// speed = 本次增量 / 真实时间间隔（相邻快照时间差），单位 bytes/s
+		// 快照实际刷盘间隔不固定（受制于轮询间隔与抖动），不能用写死的 10s 做分母，
+		// 否则轮询间隔大于 10s 时速度会被系统性放大。
+		var speed float64
+		if n := len(g.Data); n > 0 {
+			dt := float64(ts-g.Data[n-1].Timestamp) / 1000.0 // 真实间隔（秒）
+			if dt > 0 {
+				speed = totalTraffic / dt
+			}
+		}
+		// 首条无前驱点：speed 保持 0，前端会按上一条已知值填充，不影响趋势
+		g.Data = append(g.Data, seriesPoint{
+			Timestamp: ts,
 			Speed:     speed,
 		})
 	}

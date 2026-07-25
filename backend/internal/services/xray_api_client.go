@@ -3,6 +3,7 @@ package services
 import (
 	"context"
 	cryptotls "crypto/tls"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -171,6 +172,8 @@ type NodeInboundInfo struct {
 	RealityPrivateKey  string
 	RealityPublicKey   string
 	RealityServerNames string
+			TLSCert            string
+		TLSKey             string
 	ServiceName    string
 	HeaderType     string
 	GrpcMultiMode  bool
@@ -182,22 +185,33 @@ type NodeInboundInfo struct {
 	KcpUplinkCapacity   uint32
 	KcpDownlinkCapacity uint32
 	HysteriaUdpIdleTimeout int64
-	HysteriaVersion      int
+	HysteriaVersion        int
 	SplitHTTPMode    string
 	SplitHTTPHeaders string
 	Method           string
+	NodeID           uint   // 节点 ID，用于派生 SS2022 服务端主密钥 server_key
 	UserLevel        uint32
 	SniffingEnabled      bool
 	SniffingDestOverride string
 	SniffingRouteOnly    bool
+	Users            []NodeUserInfo // 入站创建时包含的用户（SS2022 需要在创建时就带用户）
+}
+
+// deriveSS2022ServerKey 由节点 ID 确定性派生 SS2022 服务端主密钥（server_key）
+// SS2022 多用户模式要求服务端持有稳定的 server_key 用于会话加密；
+// 本项目不持久化该密钥，故从节点 ID 派生，保证入站与订阅配置一致。
+func deriveSS2022ServerKey(nodeID uint) string {
+	b := sha256.Sum256([]byte(fmt.Sprintf("ss2022-server-%d", nodeID)))
+	return base64.StdEncoding.EncodeToString(b[:32])
 }
 
 // NodeUserInfo 节点用户信息 (用于添加/修改用户)
 type NodeUserInfo struct {
-	UserUUID string // Xray Email 标识符（实际存储用户 UUID）
-	ID       string // 协议账号凭证（VMess/VLESS 的 UUID，SS 的密码等）
-	Flow     string
-	Protocol string
+	UserUUID  string // Xray Email 标识符（实际存储用户 UUID）
+	ID        string // 协议账号凭证（VMess/VLESS 的 UUID，SS 的密码等）
+	Flow      string
+	Protocol  string
+	Method    string // Shadowsocks 加密方式
 	UserLevel uint32
 }
 
@@ -371,6 +385,10 @@ func (c *XrayAPIClient) TestConnectionDetail() (*ConnectionTestResult, error) {
 				}
 			}
 		}
+
+		// 去重：防止同一入站内出现重复用户（尤其是带前置节点的节点）
+		ib.Settings.Clients = deduplicateClients(ib.Settings.Clients)
+		ib.Settings.Users = deduplicateClients(ib.Settings.Users)
 	}
 
 	var users []UserTrafficInfo
@@ -618,7 +636,7 @@ func (c *XrayAPIClient) AlterInboundAddUser(inboundTag string, info NodeUserInfo
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(c.timeout)*time.Second)
 	defer cancel()
 
-	account := buildUserAccount(info.Protocol, info.ID, info.Flow)
+	account := buildUserAccount(info.Protocol, info.Method, info.ID, info.Flow)
 
 	user := &protocol.User{
 		Level:   info.UserLevel,
@@ -662,7 +680,25 @@ func (c *XrayAPIClient) AlterInboundRemoveUser(inboundTag string, userUUID strin
 	return nil
 }
 
-func buildUserAccount(protocol, accountId, flow string) *serial.TypedMessage {
+// getCipherType 将 shadowsocks 加密方法字符串转换为 CipherType 枚举值
+// 注意：本版本 xray-core 的 shadowsocks 仅支持 AEAD 系列（GCM / Poly1305 / XChaCha20 / none），
+// 已不再支持 ctr / cfb 等旧式流密码；前端也仅提供上述 AEAD 选项。
+func getCipherType(method string) shadowsocks.CipherType {
+	switch strings.ToLower(method) {
+	case "aes-128-gcm":
+		return shadowsocks.CipherType_AES_128_GCM
+	case "aes-256-gcm":
+		return shadowsocks.CipherType_AES_256_GCM
+	case "chacha20-poly1305", "chacha20-ietf-poly1305":
+		return shadowsocks.CipherType_CHACHA20_POLY1305
+	case "xchacha20-poly1305", "xchacha20-ietf-poly1305":
+		return shadowsocks.CipherType_XCHACHA20_POLY1305
+	default:
+		return shadowsocks.CipherType_AES_256_GCM
+	}
+}
+
+func buildUserAccount(protocol, method, accountId, flow string) *serial.TypedMessage {
 	switch protocol {
 	case "vmess":
 		return serial.ToTypedMessage(&vmess.Account{
@@ -675,11 +711,12 @@ func buildUserAccount(protocol, accountId, flow string) *serial.TypedMessage {
 			Encryption: "none",
 		})
 	case "shadowsocks":
+		cipher := getCipherType(method)
 		return serial.ToTypedMessage(&shadowsocks.Account{
 			Password:   accountId,
-			CipherType: shadowsocks.CipherType_AES_256_GCM,
+			CipherType: cipher,
 		})
-	case "shadowsocks_2022":
+	case "shadowsocks2022":
 		return serial.ToTypedMessage(&shadowsocks2022.Account{
 			Key: accountId,
 		})
@@ -1125,16 +1162,19 @@ func parseProxySettings(typedMsg *serial.TypedMessage, detail *InboundDetail) {
 	}
 
 	typeName := typedMsg.GetType()
+	log.Printf("[parseProxySettings] inbound %s: typeName=%s", detail.Tag, typeName)
 	if strings.Contains(typeName, "vless") {
 		detail.Protocol = "vless"
 	} else if strings.Contains(typeName, "vmess") {
 		detail.Protocol = "vmess"
 	} else if strings.Contains(typeName, "shadowsocks_2022") || strings.Contains(typeName, "shadowsocks2022") {
-		detail.Protocol = "shadowsocks_2022"
+		detail.Protocol = "shadowsocks2022"
 	} else if strings.Contains(typeName, "shadowsocks") {
 		detail.Protocol = "shadowsocks"
 	} else if strings.Contains(typeName, "hysteria") {
 		detail.Protocol = "hysteria"
+	} else if strings.Contains(typeName, "trojan") {
+		detail.Protocol = "trojan"
 	} else if strings.Contains(typeName, "dokodemo") {
 		detail.Protocol = "dokodemo"
 	} else if strings.Contains(typeName, "http") {
@@ -1153,14 +1193,20 @@ func parseProxySettings(typedMsg *serial.TypedMessage, detail *InboundDetail) {
 	switch v := protoMsg.(type) {
 	case userProvider:
 		users := v.GetUsers()
-		if detail.Protocol == "shadowsocks" {
+		if detail.Protocol == "shadowsocks2022" {
 			detail.Settings.Users = extractClientInfo(users)
+			detail.Settings.Clients = nil
+		} else if detail.Protocol == "shadowsocks" {
+			detail.Settings.Users = extractClientInfo(users)
+			detail.Settings.Clients = nil
 		} else {
 			detail.Settings.Clients = extractClientInfo(users)
 		}
 	case clientProvider:
 		clients := v.GetClients()
 		detail.Settings.Clients = extractClientInfo(clients)
+	default:
+		log.Printf("[parseProxySettings] inbound %s: unknown proxy type %T", detail.Tag, protoMsg)
 	}
 
 	type decryptionProvider interface {
@@ -1184,7 +1230,7 @@ func extractClientInfo(users []*protocol.User) []ClientInfo {
 			ID:       xrayEmail,
 		}
 
-	if account := u.GetAccount(); account != nil {
+		if account := u.GetAccount(); account != nil {
 		protoMsg, err := account.GetInstance()
 		if err != nil {
 			log.Printf("[extractClientInfo] %s: failed to get account instance: %v", xrayEmail, err)
@@ -1204,6 +1250,8 @@ func extractClientInfo(users []*protocol.User) []ClientInfo {
 				client.ID = v.GetKey()
 			case *hysteriaAccount.Account:
 				client.ID = v.GetAuth()
+			case *trojan.Account:
+				client.ID = v.GetPassword()
 			default:
 				type idProvider interface{ GetId() string }
 				type passwordProvider interface{ GetPassword() string }
@@ -1239,12 +1287,10 @@ func extractClientInfo(users []*protocol.User) []ClientInfo {
 
 // normalizeProtocolName 将数据库协议名转换为 xray-core infra/conf 识别的名称
 func normalizeProtocolName(protocol string) string {
-	switch strings.ToLower(protocol) {
-	case "shadowsocks_2022":
-		return "shadowsocks2022"
-	default:
-		return protocol
+	if protocol == "shadowsocks2022" {
+		return "shadowsocks" // Xray infra/conf 使用 "shadowsocks"，SS2022 由 method（如 2022-blake3-aes-256-gcm）区分
 	}
+	return protocol
 }
 
 func buildInboundJSON(node NodeInboundInfo) ([]byte, error) {
@@ -1260,7 +1306,8 @@ func buildInboundJSON(node NodeInboundInfo) ([]byte, error) {
 	settings := buildProxySettingsJSON(node)
 	inbound["settings"] = settings
 
-	if node.Transport != "" || node.StreamSecurity != "" {
+	// Hysteria 基于 QUIC，必须在 streamSettings 中指定 network=hysteria
+	if node.Protocol == "hysteria" || node.Transport != "" || node.StreamSecurity != "" {
 		stream := buildStreamSettingsJSON(node)
 		if stream != nil {
 			inbound["streamSettings"] = stream
@@ -1300,17 +1347,47 @@ func buildProxySettingsJSON(node NodeInboundInfo) map[string]interface{} {
 		}
 		if node.Method != "" {
 			settings["method"] = node.Method
+		} else {
+			settings["method"] = "aes-256-gcm"
 		}
 		return settings
-	case "shadowsocks_2022":
-		settings := map[string]interface{}{
-			"method": "2022-blake3-aes-128-gcm",
-			"users":  []interface{}{},
+	case "shadowsocks2022":
+		// Shadowsocks 2022 多用户模式：顶层 password 即服务端主密钥 server_key（Xray 配置字段 config.Key）
+		method := node.Method
+		if method == "" {
+			method = "2022-blake3-aes-256-gcm"
 		}
-		return settings
+		ss2022Settings := map[string]interface{}{
+			"method":   method,
+			"password": deriveSS2022ServerKey(node.NodeID), // 服务端主密钥 server_key（由节点 ID 确定性派生）
+		}
+		// SS2022 需要在创建入站时就包含用户（MultiUserServerConfig），否则不支持 AlterInbound 动态添加
+		if len(node.Users) > 0 {
+			var users []interface{}
+			for _, u := range node.Users {
+				// Xray 对用户 password 执行 base64.StdEncoding.DecodeString，必须传入合法 base64
+				// 使用 SHA-256(UUID) 派生确定性密钥，保证同一用户密钥稳定可复现
+				userKeyBytes := sha256.Sum256([]byte(u.UserUUID))
+				users = append(users, map[string]interface{}{
+					"email":    u.UserUUID,
+					"password": base64.StdEncoding.EncodeToString(userKeyBytes[:]),
+				})
+			}
+			ss2022Settings["users"] = users
+		} else {
+			ss2022Settings["users"] = []interface{}{}
+		}
+		return ss2022Settings
 	case "hysteria":
+		// 该 xray-core 版本的 Hysteria 入站仅需 users/version（proxy 层）；
+		// obfs/tls 不在 proxy 配置中（传输层 QUIC 自带 TLS，且本版本无 obfs 字段）
+		hv := node.HysteriaVersion
+		if hv <= 0 {
+			hv = 2
+		}
 		return map[string]interface{}{
-			"users": []interface{}{},
+			"users":   []interface{}{},
+			"version": hv,
 		}
 	case "trojan":
 		return map[string]interface{}{
@@ -1328,11 +1405,15 @@ func buildStreamSettingsJSON(node NodeInboundInfo) map[string]interface{} {
 	if network == "mkcp" {
 		network = "kcp"
 	}
+	// Hysteria 基于 QUIC，传输层网络必须是 "hysteria"（不能走 tcp/ws 等）
+	if node.Protocol == "hysteria" {
+		network = "hysteria"
+	}
 	stream := map[string]interface{}{
 		"network": network,
 	}
 
-	switch node.Transport {
+	switch network {
 	case "tcp":
 		tcpSettings := map[string]interface{}{}
 		needsTcpSettings := false
@@ -1434,7 +1515,27 @@ func buildStreamSettingsJSON(node NodeInboundInfo) map[string]interface{} {
 		stream["hysteriaSettings"] = hysteriaSettings
 	}
 
-	if node.StreamSecurity == "tls" {
+	// Hysteria 基于 QUIC，内置 TLS 且必须有证书（未配置时由 nodeToInboundInfo 自动生成自签证书）
+	if node.Protocol == "hysteria" {
+		stream["security"] = "tls"
+		tlsSettings := map[string]interface{}{}
+		if node.SNI != "" {
+			tlsSettings["serverName"] = node.SNI
+		}
+		if node.TLSCert != "" && node.TLSKey != "" {
+			tlsSettings["certificates"] = []map[string]interface{}{
+				{
+					"certificate": []string{node.TLSCert},
+					"key":         []string{node.TLSKey},
+				},
+			}
+		}
+		stream["tlsSettings"] = tlsSettings
+	}
+
+	// Hysteria 的 TLS 由上方 protocol 分支（node.Protocol == "hysteria"）统一处理，
+	// 此处仅处理非 Hysteria 的 TLS 协议，避免重复创建 tlsSettings 覆盖掉 Hysteria 的正确配置
+	if node.StreamSecurity == "tls" && node.Protocol != "hysteria" {
 		stream["security"] = "tls"
 		tlsSettings := map[string]interface{}{}
 		if node.SNI != "" {
@@ -1450,7 +1551,15 @@ func buildStreamSettingsJSON(node NodeInboundInfo) map[string]interface{} {
 		if node.Fingerprint != "" {
 			tlsSettings["fingerprint"] = node.Fingerprint
 		}
-		stream["tlsSettings"] = tlsSettings
+					if node.TLSCert != "" && node.TLSKey != "" {
+				tlsSettings["certificates"] = []map[string]interface{}{
+					{
+						"certificate": []string{node.TLSCert},
+						"key":         []string{node.TLSKey},
+					},
+				}
+			}
+			stream["tlsSettings"] = tlsSettings
 	} else if node.StreamSecurity == "reality" && strings.ToLower(node.Protocol) == "vless" {
 		stream["security"] = "reality"
 		realitySettings := map[string]interface{}{}

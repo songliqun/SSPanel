@@ -61,6 +61,7 @@ proxy-groups:
       - 🎯 全球直连
       - 🌍 全球代理
 {{node_name}}
+{{node_dialer}}
   - name: 🍎 苹果服务
     type: select
     proxies:

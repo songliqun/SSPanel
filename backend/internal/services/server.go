@@ -171,8 +171,7 @@ func (s *ServerService) TestServerConnection(c *gin.Context) {
 		}
 	}
 
-	// 从 Xray stats API 获取实际运行中的用户和流量
-	// Xray 的 ListInbounds 不返回动态添加的用户，需要用 stats 来获取
+	// 从 Xray stats API 获取流量数据（用于 enrich protobuf 中的用户）
 	allTraffic, _ := client.GetAllUserTraffic(false)
 	trafficMap := make(map[string]*UserTraffic)
 	for _, t := range allTraffic {
@@ -198,86 +197,92 @@ func (s *ServerService) TestServerConnection(c *gin.Context) {
 		}
 	}
 
-	// 构建 tag -> nodeID/protocol 映射
-	type nodeInfo struct {
-		id       uint
-		protocol string
-	}
-	tagToNodeInfo := make(map[string]nodeInfo)
-	for _, n := range nodes {
-		tag := n.Name
-		if tag == "" {
-			tag = fmt.Sprintf("node-%d", n.ID)
-		}
-		tagToNodeInfo[tag] = nodeInfo{id: n.ID, protocol: n.Protocol}
-	}
-
-	// 把 Xray stats 中的用户按入站分组（通过 NodeUser 的 UUID 查找 stats）
-	// 同时把数据库中 NodeUser 但不在 stats 中的也加上（刚添加的用户）
-	seenUUIDs := make(map[string]bool)
-	for uuid, nu := range uuidToNodeUser {
-		seenUUIDs[uuid] = false // 初始为 false，后面会被 stats 中的命中标记
-
-		// 找到节点对应的入站 tag
-		nodeData := tagToNodeInfo[getNodeTag(nu.NodeID, nodes)]
-		if nodeData.id == 0 {
+	// 1. Xray protobuf 用户作为主列表，数据库只做 enrich（补充流量、Flow 等），不再追加新用户
+	for _, ib := range result.NodeInbounds {
+		if ib.Settings == nil {
 			continue
 		}
 
-		// 检查该用户的 UUID 是否在 Xray stats 中存在（Xray User.Email 即用户 UUID）
-		if t, ok := trafficMap[nu.UUID]; ok {
-			seenUUIDs[uuid] = true
-			// 添加到对应入站
-			for _, ib := range result.NodeInbounds {
-				if ib.Tag == getNodeTag(nu.NodeID, nodes) {
-					if ib.Settings == nil {
-						ib.Settings = &InboundSettings{}
+		// enrich Users (Shadowsocks / SS2022)
+		for i := range ib.Settings.Users {
+			uuid := ib.Settings.Users[i].UserUUID
+			if uuid == "" {
+				uuid = ib.Settings.Users[i].ID
+			}
+			// 补充流量数据
+			if t, ok := trafficMap[uuid]; ok {
+				if ib.Settings.Users[i].Up == 0 && ib.Settings.Users[i].Down == 0 {
+					ib.Settings.Users[i].Up = t.Up
+					ib.Settings.Users[i].Down = t.Down
+				}
+			}
+			// 补充 Flow（数据库有而 Xray 没有时）
+			if nu, ok := uuidToNodeUser[uuid]; ok {
+				if ib.Settings.Users[i].Flow == "" {
+					ib.Settings.Users[i].Flow = nu.Flow
+				}
+			}
+		}
+
+		// enrich Clients (VLESS / VMess / Trojan 等)
+		for i := range ib.Settings.Clients {
+			uuid := ib.Settings.Clients[i].UserUUID
+			if uuid == "" {
+				uuid = ib.Settings.Clients[i].ID
+			}
+			// 补充流量数据
+			if t, ok := trafficMap[uuid]; ok {
+				if ib.Settings.Clients[i].Up == 0 && ib.Settings.Clients[i].Down == 0 {
+					ib.Settings.Clients[i].Up = t.Up
+					ib.Settings.Clients[i].Down = t.Down
+				}
+			}
+			// 补充 Flow（数据库有而 Xray 没有时）
+			if nu, ok := uuidToNodeUser[uuid]; ok {
+				if ib.Settings.Clients[i].Flow == "" {
+					ib.Settings.Clients[i].Flow = nu.Flow
+				}
+			}
+		}
+
+		// 2. Fallback：如果 Xray 中该入站没有用户，从数据库追加 NodeUser（避免 sync 未执行时列表为空）
+		if len(ib.Settings.Users) == 0 && len(ib.Settings.Clients) == 0 {
+			// Xray 中没有用户，从数据库追加作为 fallback
+			for _, n := range nodes {
+				ntag := n.Name
+				if ntag == "" {
+					ntag = fmt.Sprintf("node-%d", n.ID)
+				}
+				if ntag != ib.Tag {
+					continue
+				}
+				var nus []models.NodeUser
+				database.GetDB().Preload("User").Where("node_id = ? AND enable = ?", n.ID, true).Find(&nus)
+				for _, nu := range nus {
+					userUUID := ""
+					if nu.User != nil {
+						userUUID = nu.User.UUID
+					}
+					if userUUID == "" {
+						continue
 					}
 					ci := ClientInfo{
-						UserUUID: uuid,
-						ID:       uuid,
+						UserUUID: userUUID,
+						ID:       userUUID,
 						Flow:     nu.Flow,
-						Up:       t.Up,
-						Down:     t.Down,
 					}
-					if nodeData.protocol == "shadowsocks" {
-						ib.Settings.Users = append(ib.Settings.Users, ci)
-					} else {
-						ib.Settings.Clients = append(ib.Settings.Clients, ci)
+					if t, ok := trafficMap[userUUID]; ok {
+						ci.Up = t.Up
+						ci.Down = t.Down
 					}
-					break
-				}
-			}
-		}
-	}
-
-	// 也把不在 stats 中的数据库用户加上（刚添加，尚无流量）
-	for uuid, nu := range uuidToNodeUser {
-		if seenUUIDs[uuid] {
-			continue
-		}
-		nodeData := tagToNodeInfo[getNodeTag(nu.NodeID, nodes)]
-		if nodeData.id == 0 {
-			continue
-		}
-		for _, ib := range result.NodeInbounds {
-			if ib.Tag == getNodeTag(nu.NodeID, nodes) {
-				if ib.Settings == nil {
-					ib.Settings = &InboundSettings{}
-				}
-				ci := ClientInfo{
-					UserUUID: uuid,
-					ID:       uuid,
-					Flow:     nu.Flow,
-				}
-				if nodeData.protocol == "shadowsocks" {
-					ib.Settings.Users = append(ib.Settings.Users, ci)
-				} else {
 					ib.Settings.Clients = append(ib.Settings.Clients, ci)
 				}
-				break
 			}
 		}
+
+		// 3. 去重：同一入站内可能因为 enrich/fallback 产生重复用户（尤其是带前置节点的节点）
+		ib.Settings.Clients = deduplicateClients(ib.Settings.Clients)
+		ib.Settings.Users = deduplicateClients(ib.Settings.Users)
 	}
 
 	// 重新计算总用户数
@@ -309,15 +314,20 @@ func (s *ServerService) TestServerConnection(c *gin.Context) {
 	})
 }
 
-// getNodeTag 获取节点的入站 tag（与 xray_api_service.go 中的逻辑一致）
-func getNodeTag(nodeID uint, nodes []models.Node) string {
-	for _, n := range nodes {
-		if n.ID == nodeID {
-			if n.Name != "" {
-				return n.Name
-			}
-			return fmt.Sprintf("node-%d", n.ID)
+// deduplicateClients 按 UserUUID 去重（保留第一个），防止同一入站内出现重复用户
+func deduplicateClients(clients []ClientInfo) []ClientInfo {
+	seen := make(map[string]bool, len(clients))
+	result := make([]ClientInfo, 0, len(clients))
+	for _, c := range clients {
+		uuid := c.UserUUID
+		if uuid == "" {
+			uuid = c.ID
 		}
+		if seen[uuid] {
+			continue
+		}
+		seen[uuid] = true
+		result = append(result, c)
 	}
-	return ""
+	return result
 }

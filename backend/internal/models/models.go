@@ -64,7 +64,9 @@ type Node struct {
 	// TLS 参数
 	Fingerprint   string `gorm:"size:50;column:fingerprint" json:"fingerprint"`
 	ALPN          string `gorm:"size:100;column:alpn" json:"alpn"`
-	AllowInsecure bool   `gorm:"column:allow_insecure" json:"allowInsecure"`
+		AllowInsecure bool   `gorm:"column:allow_insecure" json:"allowInsecure"`
+		CertPath      string `gorm:"size:255;column:cert_path" json:"certPath"`
+		KeyPath       string `gorm:"size:255;column:key_path" json:"keyPath"`
 
 	// REALITY 参数 (仅 VLESS)
 	RealityDest      string `gorm:"size:255;column:reality_dest" json:"realityDest"`

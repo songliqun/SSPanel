@@ -48,6 +48,24 @@ export const userAPI = {
   resetUuid: (id: number) => request.post(`/users/${id}/reset-uuid`),
 }
 
+// 证书上传 API（保存证书/私钥到 backend/ssl 目录）
+const toFormData = (file: File) => {
+  const fd = new FormData()
+  fd.append('file', file)
+  return fd
+}
+
+export const certAPI = {
+  uploadCert: (file: File) =>
+    request.post('/nodes/upload-cert', toFormData(file), {
+      headers: { 'Content-Type': 'multipart/form-data' },
+    }),
+  uploadKey: (file: File) =>
+    request.post('/nodes/upload-key', toFormData(file), {
+      headers: { 'Content-Type': 'multipart/form-data' },
+    }),
+}
+
 // 统计 API
 export const statsAPI = {
   getOverview: () => request.get('/stats/overview'),

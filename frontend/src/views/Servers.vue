@@ -145,9 +145,9 @@
                     <span class="info-value">{{ ib.streamSettings?.network || '-' }}</span>
                   </div>
                   <div class="info-item">
-                    <span class="info-label">Decryption</span>
+                    <span class="info-label">加密方式</span>
                     <span class="info-value">
-                      <el-tag v-if="ib.settings?.decryption" type="info" size="small">{{ ib.settings.decryption }}</el-tag>
+                      <el-tag v-if="ib.settings?.decryption || ib.settings?.method || (ib.protocol === 'shadowsocks2022' || ib.protocol === 'shadowsocks')" type="info" size="small">{{ ib.settings?.decryption || ib.settings?.method || (ib.protocol === 'shadowsocks2022' ? '2022-blake3-aes-256-gcm' : 'aes-256-gcm') }}</el-tag>
                       <span v-else class="info-dash">-</span>
                     </span>
                   </div>
@@ -457,9 +457,9 @@
                 </div>
                 <el-table :data="getAllClients(ib)" border size="small" style="width: 100%">
                   <el-table-column type="index" label="#" width="40" />
-                  <el-table-column label="ID (UUID / Password)" min-width="360">
+                  <el-table-column label="UUID" min-width="360">
                     <template #default="{ row }">
-                      <span class="mono" :title="row.id">{{ row.id || '-' }}</span>
+                      <span class="mono" :title="row.userUuid">{{ row.userUuid || '-' }}</span>
                     </template>
                   </el-table-column>
                   <el-table-column label="Flow" width="160">

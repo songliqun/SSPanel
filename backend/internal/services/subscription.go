@@ -2,6 +2,8 @@ package services
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"net"
@@ -215,7 +217,7 @@ func buildClashConfig(nodeUsers []models.NodeUser, enableFreeNode bool, routerMo
 			// 仅生成链式代理配置（通过前置节点访问）
 			if node.ParentNodeType == "node" && node.ParentNodeId > 0 {
 				if parentName, ok := nodeNameMap[node.ParentNodeId]; ok {
-					chainedName := fmt.Sprintf("%s -> %s", proxyName, parentName)
+					chainedName := fmt.Sprintf("%s -> %s", parentName, proxyName)
 					dialerNames = append(dialerNames, chainedName)
 					chainedConfig := buildProxyConfigSingle(nu, node, chainedName, serverAddr)
 					chainedConfig = addDialerProxy(chainedConfig, parentName)
@@ -223,7 +225,7 @@ func buildClashConfig(nodeUsers []models.NodeUser, enableFreeNode bool, routerMo
 					nodeInfoBuilder.WriteString("\n")
 				}
 			} else if node.ParentNodeType == "group" && hasMiddleNodeGroup {
-				chainedName := fmt.Sprintf("%s -> ♻️ 中间节点", proxyName)
+				chainedName := fmt.Sprintf("♻️ 中间节点 -> %s", proxyName)
 				dialerNames = append(dialerNames, chainedName)
 				chainedConfig := buildProxyConfigSingle(nu, node, chainedName, serverAddr)
 				chainedConfig = addDialerProxy(chainedConfig, "♻️ 中间节点")
@@ -422,6 +424,20 @@ func replacePlaceholderLine(config, placeholder, replacement string) string {
 	return strings.Join(result, "\n")
 }
 
+// certServer 返回节点用于 server 字段的地址：仅当节点开启 TLS（或 Hysteria 协议，
+// 其本身基于 QUIC/TLS）时，优先使用证书（certPath）解析出的域名；否则直接返回原始地址。
+// 即只有开启 TLS 的节点，server 才会被自动替换为证书域名。订阅不输出 sni/servername 字段，
+// 客户端直接用 server（域名）验证证书。
+func certServer(node models.Node, serverAddr string) string {
+	if node.Protocol != "hysteria" && node.StreamSecurity != "tls" {
+		return serverAddr
+	}
+	if domain := extractCertDomain(node.CertPath); domain != "" {
+		return domain
+	}
+	return serverAddr
+}
+
 func buildProxyName(nu models.NodeUser, node models.Node) (string, string) {
 	// 使用节点的 address 作为服务器地址
 	serverAddr := node.Address
@@ -446,8 +462,8 @@ func buildProxyConfigSingle(nu models.NodeUser, node models.Node, name string, s
 		return buildVLESSConfig(nu, node, name, serverAddr)
 	case "shadowsocks":
 		return buildShadowsocksConfig(nu, node, name, serverAddr)
-	case "shadowsocks_2022":
-		return buildShadowsocks2022Config(nu, node, name, serverAddr)
+	case "shadowsocks2022":
+		return buildSS2022Config(nu, node, name, serverAddr)
 	case "trojan":
 		return buildTrojanConfig(nu, node, name, serverAddr)
 	case "hysteria":
@@ -476,7 +492,7 @@ func buildVMessConfig(nu models.NodeUser, node models.Node, name string, serverA
 	pairs := []string{
 		fmt.Sprintf("name: \"%s\"", name),
 		fmt.Sprintf("type: vmess"),
-		fmt.Sprintf("server: %s", serverAddr),
+		fmt.Sprintf("server: %s", certServer(node, serverAddr)),
 		fmt.Sprintf("port: %d", node.Port),
 		fmt.Sprintf("uuid: %s", nu.User.UUID),
 		fmt.Sprintf("alterId: %d", node.AlterID),
@@ -514,13 +530,7 @@ func buildVMessConfig(nu models.NodeUser, node models.Node, name string, serverA
 	if node.StreamSecurity == "tls" {
 		pairs = append(pairs, "tls: true")
 		pairs = append(pairs, fmt.Sprintf("skip-cert-verify: %v", node.AllowInsecure))
-		sni := node.SNI
-		if sni == "" {
-			sni = node.Host
-		}
-		if sni != "" {
-			pairs = append(pairs, fmt.Sprintf("servername: %s", sni))
-		}
+		// TLS 节点的 server 已使用证书域名，无需输出 servername/sni 字段
 		if node.Fingerprint != "" {
 			pairs = append(pairs, fmt.Sprintf("client-fingerprint: %s", node.Fingerprint))
 		}
@@ -538,7 +548,7 @@ func buildVLESSConfig(nu models.NodeUser, node models.Node, name string, serverA
 	pairs := []string{
 		fmt.Sprintf("name: \"%s\"", name),
 		"type: vless",
-		fmt.Sprintf("server: %s", serverAddr),
+		fmt.Sprintf("server: %s", certServer(node, serverAddr)),
 		fmt.Sprintf("port: %d", node.Port),
 		fmt.Sprintf("uuid: %s", nu.User.UUID),
 		fmt.Sprintf("network: %s", transport),
@@ -585,13 +595,7 @@ func buildVLESSConfig(nu models.NodeUser, node models.Node, name string, serverA
 	if node.StreamSecurity == "tls" {
 		pairs = append(pairs, "tls: true")
 		pairs = append(pairs, fmt.Sprintf("skip-cert-verify: %v", node.AllowInsecure))
-		sni := node.SNI
-		if sni == "" {
-			sni = node.Host
-		}
-		if sni != "" {
-			pairs = append(pairs, fmt.Sprintf("servername: %s", sni))
-		}
+		// TLS 节点的 server 已使用证书域名，无需输出 servername/sni 字段
 		if node.Fingerprint != "" {
 			pairs = append(pairs, fmt.Sprintf("client-fingerprint: %s", node.Fingerprint))
 		}
@@ -621,14 +625,25 @@ func buildShadowsocksConfig(nu models.NodeUser, node models.Node, name string, s
 	return flowMap(pairs)
 }
 
-func buildShadowsocks2022Config(nu models.NodeUser, node models.Node, name string, serverAddr string) string {
+func buildSS2022Config(nu models.NodeUser, node models.Node, name string, serverAddr string) string {
+	method := node.Method
+	if method == "" {
+		method = "2022-blake3-aes-256-gcm"
+	}
+	// SS2022 服务端主密钥 server_key：由节点 ID 确定性派生（与 Xray 入站配置中的派生方式一致）
+	serverKey := deriveSS2022ServerKey(node.ID)
+	// SS2022 用户密钥：使用 SHA-256(UUID) 派生确定性密钥（与 Xray 入站配置中的派生方式一致）
+	userKeyBytes := sha256.Sum256([]byte(nu.User.UUID))
+	// SS2022 多用户模式客户端 password 格式：<server_key>:<user_psk>
+	password := serverKey + ":" + base64.StdEncoding.EncodeToString(userKeyBytes[:])
+
 	pairs := []string{
 		fmt.Sprintf("name: \"%s\"", name),
 		"type: ss",
 		fmt.Sprintf("server: %s", serverAddr),
 		fmt.Sprintf("port: %d", node.Port),
-		"cipher: 2022-blake3-aes-128-gcm",
-		fmt.Sprintf("password: %s", nu.User.UUID),
+		fmt.Sprintf("cipher: %s", method),
+		fmt.Sprintf("password: %s", password),
 		"udp: true",
 	}
 
@@ -636,14 +651,46 @@ func buildShadowsocks2022Config(nu models.NodeUser, node models.Node, name strin
 }
 
 func buildHysteriaConfig(nu models.NodeUser, node models.Node, name string, serverAddr string) string {
+	hv := node.HysteriaVersion
+	if hv <= 0 {
+		hv = 2 // 默认 Hysteria 2
+	}
+
+	// Hysteria 基于 QUIC/TLS，证书通常签给域名。server 使用证书（certPath）解析出的域名，
+	// 且不输出 sni 字段，客户端直接用 server 验证证书。
+	server := certServer(node, serverAddr)
+
+	if hv >= 2 {
+		// Hysteria 2 配置
+		pairs := []string{
+			fmt.Sprintf("name: \"%s\"", name),
+			"type: hysteria2",
+			fmt.Sprintf("server: %s", server),
+			fmt.Sprintf("port: %d", node.Port),
+			fmt.Sprintf("password: %s", nu.User.UUID),
+		}
+
+		// TLS 参数（Hysteria 2 基于 QUIC，使用配置的 TLS 证书；
+		// 是否跳过证书校验由节点 AllowInsecure 决定，正式证书建议关闭）
+		pairs = append(pairs, fmt.Sprintf("skip-cert-verify: %v", node.AllowInsecure))
+
+		return flowMap(pairs)
+	}
+
+	// Hysteria 1 配置
 	pairs := []string{
 		fmt.Sprintf("name: \"%s\"", name),
 		"type: hysteria",
-		fmt.Sprintf("server: %s", serverAddr),
+		fmt.Sprintf("server: %s", server),
 		fmt.Sprintf("port: %d", node.Port),
 		fmt.Sprintf("auth: %s", nu.User.UUID),
+		"up: \"10 Mbps\"",
+		"down: \"50 Mbps\"",
 		"udp: true",
 	}
+
+	// TLS 参数（是否跳过证书校验由节点 AllowInsecure 决定）
+	pairs = append(pairs, fmt.Sprintf("skip-cert-verify: %v", node.AllowInsecure))
 
 	return flowMap(pairs)
 }
@@ -657,7 +704,7 @@ func buildTrojanConfig(nu models.NodeUser, node models.Node, name string, server
 	pairs := []string{
 		fmt.Sprintf("name: \"%s\"", name),
 		"type: trojan",
-		fmt.Sprintf("server: %s", serverAddr),
+		fmt.Sprintf("server: %s", certServer(node, serverAddr)),
 		fmt.Sprintf("port: %d", node.Port),
 		fmt.Sprintf("password: %s", nu.User.UUID),
 		"udp: true",
@@ -694,13 +741,7 @@ func buildTrojanConfig(nu models.NodeUser, node models.Node, name string, server
 	if node.StreamSecurity == "tls" {
 		pairs = append(pairs, "tls: true")
 		pairs = append(pairs, fmt.Sprintf("skip-cert-verify: %v", node.AllowInsecure))
-		sni := node.SNI
-		if sni == "" {
-			sni = node.Host
-		}
-		if sni != "" {
-			pairs = append(pairs, fmt.Sprintf("servername: %s", sni))
-		}
+		// TLS 节点的 server 已使用证书域名，无需输出 servername/sni 字段
 		if node.Fingerprint != "" {
 			pairs = append(pairs, fmt.Sprintf("client-fingerprint: %s", node.Fingerprint))
 		}

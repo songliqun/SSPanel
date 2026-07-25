@@ -5,11 +5,20 @@ import (
 	"SSPanel/internal/models"
 	"fmt"
 	"log"
+	"os"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
+)
+
+// inboundUserMap 持久化内存状态：tag -> userUUID 集合
+// 作为权威来源，避免每次重新查询 Xray 导致的状态不一致（如 Hysteria 用户提取不稳定）
+var (
+	inboundUserMap   = make(map[string]map[string]bool)
+	inboundUserMapMu sync.Mutex
 )
 
 // XrayAPIService Xray gRPC API服务管理器
@@ -274,6 +283,9 @@ func (s *XrayAPIService) syncAllNodesToXray(client *XrayAPIClient, db *gorm.DB, 
 	totalAdded := 0
 	totalRemoved := 0
 
+	inboundUserMapMu.Lock()
+	defer inboundUserMapMu.Unlock()
+
 	// 获取 Xray 上已有的入站列表
 	existingInbounds, err := client.ListInbounds()
 	if err != nil {
@@ -285,21 +297,24 @@ func (s *XrayAPIService) syncAllNodesToXray(client *XrayAPIClient, db *gorm.DB, 
 		existingTagSet[tag] = true
 	}
 
-	// 获取入站详细信息，用于精确获取每个入站的实际用户列表
-	inboundDetails, _ := client.ListInboundsDetail()
-	// tag -> 该入站中的用户 UUID 集合
-	inboundUserMap := make(map[string]map[string]bool)
-	for _, ib := range inboundDetails {
-		users := make(map[string]bool)
-		if ib.Settings != nil {
-			for _, c := range ib.Settings.Clients {
-				users[c.UserUUID] = true
-			}
-			for _, c := range ib.Settings.Users {
-				users[c.UserUUID] = true
+	// 首次初始化：从 Xray 查询入站详情，填充持久化 inboundUserMap 中尚未记录的入站
+	// 后续同步直接复用内存中的权威状态，避免 ListInboundsDetail 用户提取不稳定导致的重复添加
+	if len(inboundUserMap) == 0 {
+		inboundDetails, _ := client.ListInboundsDetail()
+		for _, ib := range inboundDetails {
+			if _, exists := inboundUserMap[ib.Tag]; !exists {
+				users := make(map[string]bool)
+				if ib.Settings != nil {
+					for _, c := range ib.Settings.Clients {
+						users[c.UserUUID] = true
+					}
+					for _, c := range ib.Settings.Users {
+						users[c.UserUUID] = true
+					}
+				}
+				inboundUserMap[ib.Tag] = users
 			}
 		}
-		inboundUserMap[ib.Tag] = users
 	}
 
 	// 构建 DB 中启用节点的 tag 集合
@@ -311,19 +326,9 @@ func (s *XrayAPIService) syncAllNodesToXray(client *XrayAPIClient, db *gorm.DB, 
 		dbTagSet[inboundTag] = true
 		dbTagsToNodes[inboundTag] = node
 
-		// 如果入站不存在，创建它
-		if !existingTagSet[inboundTag] {
-			inboundInfo := nodeToInboundInfo(node)
-			if err := client.AddInbound(inboundInfo); err != nil {
-				log.Printf("[Sync] Failed to create inbound %s: %v", inboundTag, err)
-				continue
-			}
-			existingTagSet[inboundTag] = true
-			inboundUserMap[inboundTag] = make(map[string]bool)
-			log.Printf("[Sync] Created inbound %s for node %s", inboundTag, node.Name)
-		}
+		isSS2022 := node.Protocol == "shadowsocks2022"
 
-		// 同步用户 — 使用当前入站的实际用户列表进行比对
+		// 加载启用用户
 		var enabledUsers []models.NodeUser
 		db.Where("node_id = ? AND enable = ?", node.ID, true).Preload("User").Find(&enabledUsers)
 
@@ -337,56 +342,107 @@ func (s *XrayAPIService) syncAllNodesToXray(client *XrayAPIClient, db *gorm.DB, 
 
 		// 构建 DB 中已启用用户的 UUID 集合（Xray 以 UUID 作为唯一标识，避免同邮箱用户冲突）
 		dbUUIDSet := make(map[string]bool)
-		for _, u := range enabledUsers {
-			if userUUID, ok := userUUIDMap[u.UserID]; ok {
-				dbUUIDSet[userUUID] = true
-			}
-		}
-
-		xrayUsers := inboundUserMap[inboundTag]
-
-		// 添加新用户（使用 UUID 作为 Xray Email 字段，保证唯一性）
+		var ss2022Users []NodeUserInfo
 		for _, u := range enabledUsers {
 			userUUID, ok := userUUIDMap[u.UserID]
 			if !ok {
-				continue // 用户 UUID 为空，跳过
+				continue
 			}
-			if !xrayUsers[userUUID] {
-				// 优先使用 NodeUser.Flow，若为空则回退到 Node.Flow
+			dbUUIDSet[userUUID] = true
+			if isSS2022 {
 				userFlow := u.Flow
 				if userFlow == "" {
 					userFlow = node.Flow
 				}
-				info := NodeUserInfo{
+				ss2022Users = append(ss2022Users, NodeUserInfo{
 					UserUUID:  userUUID,
 					ID:        userUUID,
 					Flow:      userFlow,
 					Protocol:  node.Protocol,
+					Method:    node.Method,
 					UserLevel: node.UserLevel,
-				}
-				if err := client.AlterInboundAddUser(inboundTag, info); err != nil {
-					log.Printf("[Sync] Failed to add user %s (%s) to %s: %v", u.User.UUID, userUUID, inboundTag, err)
-				} else {
-					totalAdded++
-					xrayUsers[userUUID] = true
-				}
+				})
 			}
 		}
 
-		// 删除多余用户（仅从当前入站移除）
-		for uuid := range xrayUsers {
-			if !dbUUIDSet[uuid] {
-				if err := client.AlterInboundRemoveUser(inboundTag, uuid); err != nil {
-					log.Printf("[Sync] Failed to remove user %s from %s: %v", uuid, inboundTag, err)
-				} else {
-					totalRemoved++
-					delete(xrayUsers, uuid)
+		if isSS2022 {
+			// SS2022: 入站创建时必须包含用户（MultiUserServerConfig），不支持 AlterInbound 动态添加/删除
+			inboundInfo := nodeToInboundInfo(node)
+			inboundInfo.Users = ss2022Users
+
+			if existingTagSet[inboundTag] {
+				// 入站已存在，需要重建以更新用户列表
+				_ = client.RemoveInbound(inboundTag)
+				delete(inboundUserMap, inboundTag)
+			}
+
+			if err := client.AddInbound(inboundInfo); err != nil {
+				log.Printf("[Sync] Failed to create inbound %s: %v", inboundTag, err)
+				continue
+			}
+			existingTagSet[inboundTag] = true
+			inboundUserMap[inboundTag] = dbUUIDSet
+			log.Printf("[Sync] SS2022 inbound %s created with %d users for node %s", inboundTag, len(ss2022Users), node.Name)
+		} else {
+			// 非 SS2022: 原有逻辑 — 创建空入站，通过 AlterInbound 管理用户
+			// 如果入站不存在，创建它
+			if !existingTagSet[inboundTag] {
+				inboundInfo := nodeToInboundInfo(node)
+				if err := client.AddInbound(inboundInfo); err != nil {
+					log.Printf("[Sync] Failed to create inbound %s: %v", inboundTag, err)
+					continue
+				}
+				existingTagSet[inboundTag] = true
+				inboundUserMap[inboundTag] = make(map[string]bool)
+				log.Printf("[Sync] Created inbound %s for node %s", inboundTag, node.Name)
+			}
+
+			xrayUsers := inboundUserMap[inboundTag]
+
+			// 添加新用户（使用 UUID 作为 Xray Email 字段，保证唯一性）
+			for _, u := range enabledUsers {
+				userUUID, ok := userUUIDMap[u.UserID]
+				if !ok {
+					continue // 用户 UUID 为空，跳过
+				}
+				if !xrayUsers[userUUID] {
+					// 优先使用 NodeUser.Flow，若为空则回退到 Node.Flow
+					userFlow := u.Flow
+					if userFlow == "" {
+						userFlow = node.Flow
+					}
+					info := NodeUserInfo{
+						UserUUID:  userUUID,
+						ID:        userUUID,
+						Flow:      userFlow,
+						Protocol:  node.Protocol,
+						Method:    node.Method,
+						UserLevel: node.UserLevel,
+					}
+					if err := client.AlterInboundAddUser(inboundTag, info); err != nil {
+						log.Printf("[Sync] Failed to add user %s (%s) to %s: %v", u.User.UUID, userUUID, inboundTag, err)
+					} else {
+						totalAdded++
+						xrayUsers[userUUID] = true
+					}
 				}
 			}
-		}
 
-		inboundUserMap[inboundTag] = xrayUsers
-		log.Printf("[Sync] Node %s (tag=%s): inbound OK, +%d users this node", node.Name, inboundTag, len(enabledUsers))
+			// 删除多余用户（仅从当前入站移除）
+			for uuid := range xrayUsers {
+				if !dbUUIDSet[uuid] {
+					if err := client.AlterInboundRemoveUser(inboundTag, uuid); err != nil {
+						log.Printf("[Sync] Failed to remove user %s from %s: %v", uuid, inboundTag, err)
+					} else {
+						totalRemoved++
+						delete(xrayUsers, uuid)
+					}
+				}
+			}
+
+			inboundUserMap[inboundTag] = xrayUsers
+			log.Printf("[Sync] Node %s (tag=%s): inbound OK, +%d users this node", node.Name, inboundTag, len(enabledUsers))
+		}
 	}
 
 	// 删除 Xray 上存在但 DB 中不存在的入站（跳过系统入站如 api）
@@ -400,6 +456,7 @@ func (s *XrayAPIService) syncAllNodesToXray(client *XrayAPIClient, db *gorm.DB, 
 			if err := client.RemoveInbound(tag); err != nil {
 				log.Printf("[Sync] Failed to remove stale inbound %s: %v", tag, err)
 			} else {
+				delete(inboundUserMap, tag) // 同步清理持久化状态
 				log.Printf("[Sync] Removed stale inbound %s", tag)
 			}
 		}
@@ -477,7 +534,9 @@ func nodeToInboundInfo(node models.Node) NodeInboundInfo {
 		StreamSecurity:     node.StreamSecurity,
 		Fingerprint:        node.Fingerprint,
 		ALPN:               node.ALPN,
-		AllowInsecure:      node.AllowInsecure,
+					AllowInsecure:      node.AllowInsecure,
+			TLSCert:            readFileContent(node.CertPath),
+			TLSKey:             readFileContent(node.KeyPath),
 		RealityDest:        node.RealityDest,
 		RealityXver:        node.RealityXver,
 		RealityShortID:     node.RealityShortID,
@@ -499,12 +558,46 @@ func nodeToInboundInfo(node models.Node) NodeInboundInfo {
 		KcpUplinkCapacity:  node.KcpUplinkCapacity,
 		KcpDownlinkCapacity: node.KcpDownlinkCapacity,
 		HysteriaUdpIdleTimeout: node.HysteriaUdpIdleTimeout,
-		HysteriaVersion:    node.HysteriaVersion,
+		HysteriaVersion:        node.HysteriaVersion,
 		SplitHTTPMode:      node.SplitHTTPMode,
 		SplitHTTPHeaders:   node.SplitHTTPHeaders,
 		Method:             node.Method,
+		NodeID:             node.ID,
 		UserLevel:          node.UserLevel,
 	}
+}
+
+// loadNodeUsers 加载节点的启用用户，返回 []NodeUserInfo
+func loadNodeUsers(db *gorm.DB, node models.Node) []NodeUserInfo {
+	var enabledUsers []models.NodeUser
+	db.Where("node_id = ? AND enable = ?", node.ID, true).Preload("User").Find(&enabledUsers)
+
+	var users []NodeUserInfo
+	userUUIDMap := make(map[uint]string)
+	for _, u := range enabledUsers {
+		if u.User.UUID != "" {
+			userUUIDMap[u.UserID] = u.User.UUID
+		}
+	}
+	for _, u := range enabledUsers {
+		userUUID, ok := userUUIDMap[u.UserID]
+		if !ok {
+			continue
+		}
+		userFlow := u.Flow
+		if userFlow == "" {
+			userFlow = node.Flow
+		}
+		users = append(users, NodeUserInfo{
+			UserUUID:  userUUID,
+			ID:        userUUID,
+			Flow:      userFlow,
+			Protocol:  node.Protocol,
+			Method:    node.Method,
+			UserLevel: node.UserLevel,
+		})
+	}
+	return users
 }
 
 // AddNodeToXray 在 Xray 上创建节点入站并同步用户（供 NodeService.CreateNode 调用）
@@ -523,12 +616,20 @@ func (s *XrayAPIService) AddNodeToXray(node *models.Node) {
 	inboundTag := nodeToInboundTag(*node)
 	inboundInfo := nodeToInboundInfo(*node)
 
+	// SS2022: 入站创建时必须包含用户（MultiUserServerConfig），不支持 AlterInbound 动态添加
+	if node.Protocol == "shadowsocks2022" {
+		inboundInfo.Users = loadNodeUsers(db, *node)
+	}
+
 	err := s.executeWithRetry(db, &server, fmt.Sprintf("[AddNode] Node %s", node.Name), func(client *XrayAPIClient) error {
 		if err := client.AddInbound(inboundInfo); err != nil {
 			log.Printf("[AddNode] Failed to create inbound %s for node %s: %v", inboundTag, node.Name, err)
 			return err
 		}
-		s.syncNodeUsers(client, *node)
+		// SS2022 入站已包含用户，无需再同步
+		if node.Protocol != "shadowsocks2022" {
+			s.syncNodeUsers(client, *node, true) // 刚创建的空入站，无现有用户
+		}
 		return nil
 	})
 	if err != nil {
@@ -556,6 +657,10 @@ func (s *XrayAPIService) RemoveNodeFromXray(node *models.Node) {
 	})
 	if err != nil {
 		log.Printf("[RemoveNode] Failed to remove inbound %s: %v", inboundTag, err)
+	} else {
+		inboundUserMapMu.Lock()
+		delete(inboundUserMap, inboundTag)
+		inboundUserMapMu.Unlock()
 	}
 }
 
@@ -576,6 +681,11 @@ func (s *XrayAPIService) UpdateNodeInXray(node *models.Node) {
 	inboundTag := nodeToInboundTag(*node)
 	inboundInfo := nodeToInboundInfo(*node)
 
+	// SS2022: 入站创建时必须包含用户（MultiUserServerConfig），不支持 AlterInbound 动态添加
+	if node.Protocol == "shadowsocks2022" {
+		inboundInfo.Users = loadNodeUsers(db, *node)
+	}
+
 	label := fmt.Sprintf("[UpdateNode] Node %s", node.Name)
 
 	err := s.executeWithRetry(db, &server, label, func(client *XrayAPIClient) error {
@@ -587,7 +697,10 @@ func (s *XrayAPIService) UpdateNodeInXray(node *models.Node) {
 			return err
 		}
 		log.Printf("[UpdateNode] Node %s (id=%d): Inbound %s created successfully in Xray", node.Name, node.ID, inboundTag)
-		s.syncNodeUsers(client, *node)
+		// SS2022 入站已包含用户，无需再同步
+		if node.Protocol != "shadowsocks2022" {
+			s.syncNodeUsers(client, *node, true) // 刚创建的空入站，无现有用户
+		}
 		return nil
 	})
 	if err != nil {
@@ -613,12 +726,19 @@ func (s *XrayAPIService) ToggleNodeInXray(node *models.Node) {
 	if node.Enable {
 		// 启用：创建入站 + 同步用户
 		inboundInfo := nodeToInboundInfo(*node)
+		// SS2022: 入站创建时必须包含用户（MultiUserServerConfig），不支持 AlterInbound 动态添加
+		if node.Protocol == "shadowsocks2022" {
+			inboundInfo.Users = loadNodeUsers(db, *node)
+		}
 		err := s.executeWithRetry(db, &server, fmt.Sprintf("[ToggleNode] Node %s (enable)", node.Name), func(client *XrayAPIClient) error {
 			if err := client.AddInbound(inboundInfo); err != nil {
 				log.Printf("[ToggleNode] Failed to create inbound %s: %v", inboundTag, err)
 				return err
 			}
-			s.syncNodeUsers(client, *node)
+			// SS2022 入站已包含用户，无需再同步
+			if node.Protocol != "shadowsocks2022" {
+				s.syncNodeUsers(client, *node, true) // 刚创建的空入站，无现有用户
+			}
 			return nil
 		})
 		if err != nil {
@@ -631,13 +751,24 @@ func (s *XrayAPIService) ToggleNodeInXray(node *models.Node) {
 		})
 		if err != nil {
 			log.Printf("[ToggleNode] Failed to disable node %s: %v", node.Name, err)
+		} else {
+			inboundUserMapMu.Lock()
+			delete(inboundUserMap, inboundTag)
+			inboundUserMapMu.Unlock()
 		}
 	}
 }
 
 // syncNodeUsers 同步单个节点的用户到 Xray（需要已有 XrayAPIClient）
-func (s *XrayAPIService) syncNodeUsers(client *XrayAPIClient, node models.Node) {
+// inboundIsEmpty: true = 入站刚创建/重建，清空内存中的用户状态；false = 保留现有状态
+func (s *XrayAPIService) syncNodeUsers(client *XrayAPIClient, node models.Node, inboundIsEmpty bool) {
 	inboundTag := nodeToInboundTag(node)
+
+	// SS2022: 不支持 AlterInbound 动态添加/删除用户，需要重建入站来同步用户列表
+	if node.Protocol == "shadowsocks2022" {
+		s.syncSS2022NodeUsers(client, node)
+		return
+	}
 
 	var enabledUsers []models.NodeUser
 	database.GetDB().Where("node_id = ? AND enable = ?", node.ID, true).Preload("User").Find(&enabledUsers)
@@ -654,19 +785,18 @@ func (s *XrayAPIService) syncNodeUsers(client *XrayAPIClient, node models.Node) 
 		}
 	}
 
-	// 从入站详情中获取当前入站的实际用户列表（而非依赖流量统计）
-	details, _ := client.ListInboundsDetail()
-	existingSet := make(map[string]bool)
-	for _, ib := range details {
-		if ib.Tag == inboundTag && ib.Settings != nil {
-			for _, c := range ib.Settings.Clients {
-				existingSet[c.UserUUID] = true
-			}
-			for _, c := range ib.Settings.Users {
-				existingSet[c.UserUUID] = true
-			}
-		}
+	inboundUserMapMu.Lock()
+	if inboundIsEmpty {
+		inboundUserMap[inboundTag] = make(map[string]bool)
+	} else if inboundUserMap[inboundTag] == nil {
+		inboundUserMap[inboundTag] = make(map[string]bool)
 	}
+	// 复制当前状态到本地集合，避免在网络操作期间持有锁
+	existingSet := make(map[string]bool, len(inboundUserMap[inboundTag]))
+	for k, v := range inboundUserMap[inboundTag] {
+		existingSet[k] = v
+	}
+	inboundUserMapMu.Unlock()
 
 	added := 0
 	for _, u := range enabledUsers {
@@ -675,7 +805,6 @@ func (s *XrayAPIService) syncNodeUsers(client *XrayAPIClient, node models.Node) 
 			continue // 用户 UUID 为空，跳过
 		}
 		if !existingSet[userUUID] {
-			// 优先使用 NodeUser.Flow，若为空则回退到 Node.Flow
 			userFlow := u.Flow
 			if userFlow == "" {
 				userFlow = node.Flow
@@ -685,16 +814,50 @@ func (s *XrayAPIService) syncNodeUsers(client *XrayAPIClient, node models.Node) 
 				ID:        userUUID,
 				Flow:      userFlow,
 				Protocol:  node.Protocol,
+				Method:    node.Method,
 				UserLevel: node.UserLevel,
 			}
 			if err := client.AlterInboundAddUser(inboundTag, info); err != nil {
 				log.Printf("[SyncUsers] Failed to add %s (%s) to %s: %v", u.User.UUID, userUUID, inboundTag, err)
 			} else {
 				added++
+				existingSet[userUUID] = true // 更新本地集合
 			}
 		}
 	}
+	// 批量写回持久化状态
+	inboundUserMapMu.Lock()
+	inboundUserMap[inboundTag] = existingSet
+	inboundUserMapMu.Unlock()
 	log.Printf("[SyncUsers] Node %s: +%d users synced", node.Name, added)
+}
+
+// syncSS2022NodeUsers 同步 SS2022 节点用户 — 通过重建入站实现（SS2022 不支持 AlterInbound 动态添加/删除）
+func (s *XrayAPIService) syncSS2022NodeUsers(client *XrayAPIClient, node models.Node) {
+	inboundTag := nodeToInboundTag(node)
+
+	// 加载当前启用的用户
+	ss2022Users := loadNodeUsers(database.GetDB(), node)
+
+	// 重建入站以包含最新的用户列表
+	inboundInfo := nodeToInboundInfo(node)
+	inboundInfo.Users = ss2022Users
+
+	// 先删除旧入站再创建新的（入站不存在时 Remove 会返回错误但不影响后续操作）
+	_ = client.RemoveInbound(inboundTag)
+	if err := client.AddInbound(inboundInfo); err != nil {
+		log.Printf("[SyncSS2022] Failed to rebuild inbound %s for node %s: %v", inboundTag, node.Name, err)
+		return
+	}
+	// 更新持久化用户状态
+	userSet := make(map[string]bool)
+	for _, u := range ss2022Users {
+		userSet[u.UserUUID] = true
+	}
+	inboundUserMapMu.Lock()
+	inboundUserMap[inboundTag] = userSet
+	inboundUserMapMu.Unlock()
+	log.Printf("[SyncSS2022] Node %s (tag=%s): inbound rebuilt with %d users", node.Name, inboundTag, len(ss2022Users))
 }
 
 // SyncNodeUsersByID 根据节点 ID 同步该节点的用户到 Xray（公共方法，自动创建连接）
@@ -722,7 +885,7 @@ func (s *XrayAPIService) SyncNodeUsersByID(nodeID uint) error {
 	}
 	defer client.Close()
 
-	s.syncNodeUsers(client, node)
+	s.syncNodeUsers(client, node, false) // 入站已存在，需查询现有用户做去重
 	log.Printf("[SyncNodeUsers] Node %d synced successfully", nodeID)
 	return nil
 }
@@ -852,4 +1015,17 @@ func (s *XrayAPIService) ResetServiceTraffic(c *gin.Context) {
 	} else {
 		c.JSON(200, gin.H{"message": "All traffic reset successfully"})
 	}
+}
+
+// readFileContent 读取文件内容并返回字符串（用于读取 TLS 证书/私钥）
+func readFileContent(path string) string {
+	if path == "" {
+		return ""
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		log.Printf("[readFileContent] 读取文件失败 %s: %v", path, err)
+		return ""
+	}
+	return string(data)
 }

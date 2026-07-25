@@ -39,6 +39,12 @@ func (s *NodeService) CreateNode(c *gin.Context) {
 		node.StreamSecurity = "none"
 	}
 
+	// Hysteria 基于 QUIC，内置 TLS 且必须有证书，必须由用户配置 certPath/keyPath
+	if node.Protocol == "hysteria" && (node.CertPath == "" || node.KeyPath == "") {
+		c.JSON(400, gin.H{"error": "Hysteria 节点必须配置 TLS 证书：请填写 certPath 与 keyPath"})
+		return
+	}
+
 	db := database.GetDB()
 	if err := db.Create(&node).Error; err != nil {
 		log.Printf("[CreateNode] Database create failed: %v", err)
@@ -84,6 +90,12 @@ func (s *NodeService) UpdateNode(c *gin.Context) {
 		req.StreamSecurity = "none"
 	}
 
+	// Hysteria 基于 QUIC，内置 TLS 且必须有证书，必须由用户配置 certPath/keyPath
+	if req.Protocol == "hysteria" && (req.CertPath == "" || req.KeyPath == "") {
+		c.JSON(400, gin.H{"error": "Hysteria 节点必须配置 TLS 证书：请填写 certPath 与 keyPath"})
+		return
+	}
+
 	db := database.GetDB()
 	result := db.Model(&models.Node{}).Where("id = ?", id).Updates(map[string]interface{}{
 		"name":                 req.Name,
@@ -96,6 +108,8 @@ func (s *NodeService) UpdateNode(c *gin.Context) {
 		"host":                 req.Host,
 		"sni":                  req.SNI,
 		"stream_security":      req.StreamSecurity,
+		"cert_path":            req.CertPath,
+		"key_path":             req.KeyPath,
 		"fingerprint":          req.Fingerprint,
 		"alpn":                 req.ALPN,
 		"allow_insecure":       req.AllowInsecure,
@@ -120,7 +134,7 @@ func (s *NodeService) UpdateNode(c *gin.Context) {
 		"kcp_uplink_capacity":  req.KcpUplinkCapacity,
 		"kcp_downlink_capacity": req.KcpDownlinkCapacity,
 		"hysteria_udp_idle_timeout": req.HysteriaUdpIdleTimeout,
-		"hysteria_version":      req.HysteriaVersion,
+		"hysteria_version":          req.HysteriaVersion,
 		"split_http_mode":       req.SplitHTTPMode,
 		"split_http_headers":    req.SplitHTTPHeaders,
 		"method":                req.Method,
