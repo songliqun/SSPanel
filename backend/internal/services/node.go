@@ -102,6 +102,7 @@ func (s *NodeService) UpdateNode(c *gin.Context) {
 		"protocol":             req.Protocol,
 		"address":              req.Address,
 		"port":                 req.Port,
+		"server_id":            req.ServerID,
 		"alter_id":             req.AlterID,
 		"transport":            req.Transport,
 		"path":                 req.Path,

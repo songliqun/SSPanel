@@ -30,6 +30,9 @@ proxy-groups:
   - name: ♻️ 中间节点
     type: select
     proxies:
+#==================>>FreeNode<<==================
+      - ❌ 免费节点
+#==================>>FreeNode<<==================
 {{node_name}}
   - name: 🚀 节点选择
     type: select

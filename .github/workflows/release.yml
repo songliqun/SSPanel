@@ -1,0 +1,238 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '发布标签（例如 v1.0.0），留空则使用 nightly-日期'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: 构建与发布
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 设置 Go 环境
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+
+      - name: 设置 Node.js 环境
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: 构建前端
+        run: |
+          cd frontend
+          npm install
+          npm run build
+
+      - name: 复制前端产物到后端嵌入目录
+        run: |
+          mkdir -p backend/internal/frontend/dist
+          cp -r frontend/dist/* backend/internal/frontend/dist/
+
+      # ------------------------------------------------------------------
+      # 编译主面板（多平台）
+      # ------------------------------------------------------------------
+      - name: 编译主面板（多平台）
+        run: |
+          set -e
+          mkdir -p publish
+          cd backend
+          for os_arch in "linux/amd64" "linux/arm64" "windows/amd64"; do
+            IFS='/' read -r goos goarch <<< "$os_arch"
+            output="ss-panel"
+            [ "$goos" = "windows" ] && output="ss-panel.exe"
+            dest_name="ss-panel-${goos}-${goarch}"
+            [ "$goos" = "windows" ] && dest_name="${dest_name}.exe"
+            echo "▶ 构建主面板: $goos/$goarch"
+            GOOS="$goos" GOARCH="$goarch" CGO_ENABLED=0 go build \
+              -o "../publish/${dest_name}" \
+              -trimpath -buildvcs=false \
+              -ldflags="-s -w -buildid=" \
+              ./cmd/server
+          done
+          cd ..
+
+      # ------------------------------------------------------------------
+      # 下载各平台 Xray 二进制（用于嵌入 xray-proxy，运行时自动解压）
+      # ------------------------------------------------------------------
+      - name: 下载各平台 Xray 二进制
+        run: |
+          set -e
+          mkdir -p $HOME/.xray
+
+          echo "▶ 下载 Xray linux amd64"
+          curl -sL "https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip" \
+            -o $HOME/.xray/linux-amd64.zip
+          unzip -q -o $HOME/.xray/linux-amd64.zip xray -d $HOME/.xray/linux-amd64
+          chmod +x $HOME/.xray/linux-amd64/xray
+
+          echo "▶ 下载 Xray linux arm64"
+          curl -sL "https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-arm64-v8a.zip" \
+            -o $HOME/.xray/linux-arm64.zip
+          unzip -q -o $HOME/.xray/linux-arm64.zip xray -d $HOME/.xray/linux-arm64
+          chmod +x $HOME/.xray/linux-arm64/xray
+
+          echo "▶ 下载 Xray windows amd64"
+          curl -sL "https://github.com/XTLS/Xray-core/releases/latest/download/Xray-windows-64.zip" \
+            -o $HOME/.xray/windows-amd64.zip
+          unzip -q -o $HOME/.xray/windows-amd64.zip xray.exe -d $HOME/.xray/windows-amd64
+
+      - name: 编译 xray-proxy（多平台，嵌入对应平台 Xray）
+        run: |
+          set -e
+          TARGETS=("linux amd64" "linux arm64" "windows amd64")
+
+          for item in "${TARGETS[@]}"; do
+            read -r goos goarch <<< "$item"
+            exe_suffix=""
+            [ "$goos" = "windows" ] && exe_suffix=".exe"
+            output_name="xray-proxy-${goos}-${goarch}${exe_suffix}"
+            dest_path="publish/${output_name}"
+
+            echo ""
+            echo "================================================"
+            echo "▶ 编译 xray-proxy : $goos / $goarch"
+            echo "================================================"
+
+            # ---- 复制对应平台的 Xray 二进制 ----
+            mkdir -p xray-proxy/data
+            if [ "$goos" = "windows" ]; then
+              cp -f "$HOME/.xray/${goos}-${goarch}/xray.exe" "xray-proxy/data/xray.exe"
+            else
+              cp -f "$HOME/.xray/${goos}-${goarch}/xray" "xray-proxy/data/xray"
+            fi
+
+            # ---- 执行交叉编译 ----
+            (
+              cd xray-proxy
+              GOOS="$goos" GOARCH="$goarch" CGO_ENABLED=0 go build \
+                -o "../${dest_path}" \
+                -trimpath -buildvcs=false \
+                -ldflags="-s -w -buildid=" \
+                ./cmd/server
+            )
+
+            echo "✓ 完成: ${dest_path}"
+          done
+
+      # ------------------------------------------------------------------
+      # 按平台压缩打包
+      # ------------------------------------------------------------------
+      - name: 按平台压缩打包
+        run: |
+          set -e
+          mkdir -p tmp_pkg
+          cd publish
+
+          for base in ss-panel xray-proxy; do
+            for os_arch in "linux-amd64" "linux-arm64" "windows-amd64"; do
+              IFS='-' read -r goos goarch <<< "$os_arch"
+              exe_suffix=""
+              [ "$goos" = "windows" ] && exe_suffix=".exe"
+              bin_file="${base}-${goos}-${goarch}${exe_suffix}"
+
+              if [ ! -f "$bin_file" ]; then
+                echo "⚠ 跳过（文件不存在）: $bin_file"
+                continue
+              fi
+
+              pkg_dir="../tmp_pkg/${base}-${os_arch}"
+              mkdir -p "$pkg_dir"
+              cp "$bin_file" "$pkg_dir/"
+
+              # 复制对应的默认配置文件
+              if [ "$base" = "ss-panel" ]; then
+                cp ../backend/data/config.yaml "$pkg_dir/"
+              else
+                cp ../xray-proxy/config.yaml "$pkg_dir/"
+              fi
+
+              # 创建压缩包
+              if [ "$goos" = "windows" ]; then
+                archive_name="${base}-${os_arch}.zip"
+                (cd ../tmp_pkg && zip -r "../publish/${archive_name}" "${base}-${os_arch}")
+                echo "✓ 打包: ${archive_name}"
+              else
+                archive_name="${base}-${os_arch}.tar.gz"
+                (cd ../tmp_pkg && tar -czf "../publish/${archive_name}" "${base}-${os_arch}")
+                echo "✓ 打包: ${archive_name}"
+              fi
+
+              rm -rf "$pkg_dir"
+            done
+          done
+
+          # 清理原始二进制文件，只保留压缩包和 checksums
+          rm -f ss-panel-* xray-proxy-*
+
+      - name: 生成 Checksums
+        run: |
+          cd publish
+          checksum_file="checksums.txt"
+          : > "$checksum_file"
+          for f in ss-panel-*.tar.gz ss-panel-*.zip xray-proxy-*.tar.gz xray-proxy-*.zip; do
+            [ -f "$f" ] || continue
+            sha256sum "$f" >> "$checksum_file"
+            echo "✓ 校验: $f"
+          done
+
+      - name: 确定发布标签
+        id: tag
+        run: |
+          if [ -n "${{ github.event.inputs.tag }}" ]; then
+            echo "tag=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
+          elif [ -n "${{ github.ref_name }}" ] && [ "${{ github.ref_type }}" = "tag" ]; then
+            echo "tag=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=nightly-$(date +%Y%m%d)" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 创建 Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.tag }}
+          name: ${{ steps.tag.outputs.tag }}
+          body: |
+            ## 发布说明
+
+            本次发布包含以下压缩包，下载对应平台后解压即可使用：
+            - **ss-panel** — 主面板程序，包含 Web 管理界面（前端已嵌入二进制中）
+            - **xray-proxy** — 远程代理程序，部署在远程服务器上用于集中管理节点
+
+            ### 架构对应表
+            | 文件名后缀 | 系统 / 架构 |
+            |------------|-------------|
+            | `-linux-amd64.tar.gz` | Linux x86_64 |
+            | `-linux-arm64.tar.gz` | Linux arm64 |
+            | `-windows-amd64.zip` | Windows x86_64 |
+
+            ### 快速使用
+            1. 下载对应平台的 `ss-panel` 压缩包并解压
+            2. 进入解压目录，将 `config.yaml` 复制到 `data/` 文件夹中
+            3. `./ss-panel` 启动，访问 http://localhost:8080
+
+            ### xray-proxy 部署
+            1. 下载对应平台的 `xray-proxy` 压缩包并解压
+            2. `xray-core` 已嵌入：运行时会自动解压到 `runtime/` 文件夹中，**无需手动下载 xray-core**
+            3. 如需自定义配置，修改解压目录中的 `config.yaml`（可选）
+            4. `./xray-proxy` 启动，默认监听 `0.0.0.0:10086`
+
+            > ⚠️ **注意**：首次启动的主面板中，用户名为 `admin` 且第一个注册的账号将成为管理员。
+          files: publish/*
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
