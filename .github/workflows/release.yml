@@ -20,17 +20,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: 检出代码
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: 设置 Go 环境
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
 
       - name: 设置 Node.js 环境
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: 20
+          node-version: 22
 
       - name: 构建前端
         run: |
@@ -177,7 +178,8 @@ jobs:
           done
 
           # 清理原始二进制文件，只保留压缩包和 checksums
-          rm -f ss-panel-* xray-proxy-*
+          # 注意：不能用 ss-panel-* 这类通配符 rm，它会连同 .tar.gz/.zip 压缩包一起删掉
+          find . -maxdepth 1 -type f \( -name 'ss-panel-*' -o -name 'xray-proxy-*' \) ! -name '*.tar.gz' ! -name '*.zip' -delete
 
       - name: 生成 Checksums
         run: |
